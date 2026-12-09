@@ -75,6 +75,10 @@ Each run writes a fresh, private (`0700`) directory `qsd-out/run-<timestamp>-<id
 per-tool logs under `logs/`. **Treat that directory as sensitive**: raw outputs and
 logs contain code snippets and findings about your systems.
 
+**Tools run side by side**: `--jobs 4` (the default) runs up to four tools at once, SonarQube
+included, but never two runs of the same tool, so each scanner's API and local cache see the same
+load as before. The report does not depend on `--jobs`; `--jobs 1` runs them one after another.
+
 Limit the tools with `--tools snyk,trivy,clamav`. Paths in the config resolve against
 the config file and may not point outside the project. See
 [`examples/qsd.example.json`](examples/qsd.example.json):

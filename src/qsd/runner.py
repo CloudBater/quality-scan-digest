@@ -19,9 +19,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from importlib import resources
 
 from .model import safe_name
@@ -502,8 +504,16 @@ def _python_shim():
     return shim
 
 
-def scan(config, base, out_dir, version="", tools=TOOLS):
-    """Run every enabled tool for every project. Returns (manifest, run_dir)."""
+def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
+    """Run every enabled tool for every project. Returns (manifest, run_dir).
+
+    `jobs` > 1 runs different tools at the same time (SonarQube, Snyk, Trivy, ...), but never
+    two runs of one tool, so a scanner's API and local cache see the same load as a serial run.
+    Each job writes into its own dicts, merged afterwards in the serial order, so the manifest
+    does not depend on `jobs`.
+    """
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ConfigError("jobs must be a positive integer")
     validate(config, base)
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     os.makedirs(out_dir, mode=0o700, exist_ok=True)
@@ -539,49 +549,39 @@ def scan(config, base, out_dir, version="", tools=TOOLS):
             "semgrep_partial_is_gap": bool(config.get("semgrep_partial_is_gap", False))}})
 
     shim = _python_shim() if "snyk" in tools else None
-    sonar = None
+    sonar_box = []
     try:
+        # Per project, in the order the serial run wrote them: SonarQube, the stubs for
+        # skipped tools, then each tool.
+        parts = {pr["name"]: [] for pr in projects}
+        items = []
         if "sonarqube" in tools:
-            if not have("docker"):
-                for pr in projects:
-                    pr["out"]["sonarqube"] = {}
-                    pr["out"]["notes"]["SonarQube"] = "docker not on PATH"
-            else:
-                sonar = Sonar(logs)
-                errors = (SonarError, OSError, ValueError, KeyError)
-
-                def fail(pr, exc):
-                    warn(f"SonarQube {pr['name']}: {exc}")
-                    pr["out"]["sonarqube"] = {}
-                    pr["out"]["notes"]["SonarQube"] = str(exc)
-                try:
-                    sonar.up()
-                except errors as exc:  # the server itself is down: every project is affected
-                    for pr in projects:
-                        fail(pr, exc)
-                else:
-                    # One project's problem (say, a refused sonar-project.properties) is
-                    # that project's gap, not everyone's.
-                    scanned = []
-                    for pr in projects:
-                        key = pr["cfg"].get("sonar_project_key") or pr["name"]
-                        try:
-                            sonar.scan(pr["path"], key,
-                                       os.path.join(logs, f"{pr['name']}.sonar.log"),
-                                       pr["cfg"].get("sonar_args") or ())
-                            scanned.append(pr)
-                        except errors as exc:
-                            fail(pr, exc)
-                    for pr in scanned:
-                        key = pr["cfg"].get("sonar_project_key") or pr["name"]
-                        try:
-                            sonar.wait(key)
-                            pr["out"]["sonarqube"] = sonar.export(key, raw)
-                        except errors as exc:
-                            fail(pr, exc)
+            sonar_parts = {pr["name"]: ({}, {}) for pr in projects}
+            for pr in projects:
+                parts[pr["name"]].append(sonar_parts[pr["name"]])
+            items.append(("sonarqube", lambda: _sonar_lane(projects, raw, logs, sonar_parts,
+                                                           sonar_box)))
         for pr in projects:
-            _scan_project(pr, raw, logs, tools, settings)
+            skipped = ({}, {})
+            _register_skipped(*skipped, tools, pr["cfg"], os.path.join(raw, pr["name"]))
+            parts[pr["name"]].append(skipped)
+        by_tool = {}
+        for pr in projects:
+            for tool, job in _project_jobs(pr, raw, logs, tools, settings):
+                part = ({}, {})
+                parts[pr["name"]].append(part)
+                by_tool.setdefault(tool, []).append((tool, lambda job=job, part=part: job(*part)))
+        # Tool-major order, so the first free workers go to different tools.
+        for tool in TOOLS:
+            items += by_tool.get(tool, [])
+        _run_jobs(items, jobs)
+        for pr in projects:
+            out = pr["out"]
+            for part_out, part_notes in parts[pr["name"]]:
+                _merge(out, out["notes"], part_out, part_notes)
+            _set_coverage(pr)
     finally:
+        sonar = sonar_box[0] if sonar_box else None
         if sonar:
             sonar.down()
         if shim:
@@ -595,131 +595,223 @@ def scan(config, base, out_dir, version="", tools=TOOLS):
     return manifest, run_dir
 
 
-def _scan_project(pr, raw, logs, tools, settings):
-    cfg, path, name, out = pr["cfg"], pr["path"], pr["name"], pr["out"]
-    notes = out["notes"]
+def _run_jobs(items, jobs):
+    """Run (tool, fn) items, at most `jobs` at once and one per tool; re-raise the first error."""
+    if jobs <= 1:
+        for _, fn in items:
+            fn()
+        return
+    locks = {tool: threading.Lock() for tool, _ in items}
+
+    def call(tool, fn):
+        with locks[tool]:
+            fn()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(call, tool, fn) for tool, fn in items]
+        for f in futures:
+            f.result()
+
+
+def _sonar_lane(projects, raw, logs, parts, box):
+    """Start SonarQube, scan, wait and export every project. Writes only into `parts`."""
+    if not have("docker"):
+        for pr in projects:
+            out, notes = parts[pr["name"]]
+            out["sonarqube"] = {}
+            notes["SonarQube"] = "docker not on PATH"
+        return
+    sonar = Sonar(logs)
+    box.append(sonar)                       # torn down by scan(), whatever happens here
+    errors = (SonarError, OSError, ValueError, KeyError)
+
+    def fail(pr, exc):
+        warn(f"SonarQube {pr['name']}: {exc}")
+        out, notes = parts[pr["name"]]
+        out["sonarqube"] = {}
+        notes["SonarQube"] = str(exc)
+    try:
+        sonar.up()
+    except errors as exc:  # the server itself is down: every project is affected
+        for pr in projects:
+            fail(pr, exc)
+        return
+    # One project's problem (say, a refused sonar-project.properties) is
+    # that project's gap, not everyone's.
+    scanned = []
+    for pr in projects:
+        key = pr["cfg"].get("sonar_project_key") or pr["name"]
+        try:
+            sonar.scan(pr["path"], key, os.path.join(logs, f"{pr['name']}.sonar.log"),
+                       pr["cfg"].get("sonar_args") or ())
+            scanned.append(pr)
+        except errors as exc:
+            fail(pr, exc)
+    for pr in scanned:
+        key = pr["cfg"].get("sonar_project_key") or pr["name"]
+        try:
+            sonar.wait(key)
+            parts[pr["name"]][0]["sonarqube"] = sonar.export(key, raw)
+        except errors as exc:
+            fail(pr, exc)
+
+
+def _project_jobs(pr, raw, logs, tools, settings):
+    """One (tool, job) per enabled tool. A job writes only into the `out` and `notes` it is given."""
+    cfg, path, name = pr["cfg"], pr["path"], pr["name"]
     stem = os.path.join(raw, name)
-    # Tools left out of --tools still appear in `sources` as optional skips, so a
-    # screenshot cannot look like "only these scanners exist".
-    _register_skipped(out, notes, tools, cfg, stem)
 
     def lg(tool):
         return os.path.join(logs, f"{name}.{tool}.log")
 
+    jobs = []
+
     if "snyk" in tools:
-        products = {"Open Source": f"{stem}-snyk-oss.json", "Code": f"{stem}-snyk-code.json",
-                    "IaC": f"{stem}-snyk-iac.json"}
-        if cfg.get("image"):
-            products["Container"] = f"{stem}-snyk-container.json"
-        out["snyk"] = dict(products)
-        if not have("snyk"):
-            for p in products:
-                notes[f"Snyk {p}"] = "snyk not on PATH"
-        else:
-            log(f"Snyk: {name}")
-            sev = settings["snyk_severity"]
-            # --fail-fast turns a partially scanned --all-projects run into a
-            # failure instead of a complete-looking partial result.
-            oss = cfg.get("snyk_open_source_args") or ["--all-projects", "--fail-fast"]
-            for prod, args in (("Open Source", ["test", *oss]), ("Code", ["code", "test"])):
-                why = snyk(args, path, products[prod], lg(f"snyk-{prod.split()[0].lower()}"), sev)
-                if why:
-                    notes[f"Snyk {prod}"] = why
-            state, where = render_helm(cfg, path, lg("helm"))
-            if state == "failed":
-                notes["Snyk IaC"] = where
-                _rm(products["IaC"])
-            else:
-                try:
-                    # snyk iac refuses a target outside cwd, so run inside the render.
-                    why = snyk(["iac", "test", "."], where, products["IaC"], lg("snyk-iac"), sev)
-                    if why:
-                        notes["Snyk IaC"] = why
-                finally:
-                    if state == "rendered":
-                        shutil.rmtree(where, ignore_errors=True)
+        def job_snyk(out, notes):
+            products = {"Open Source": f"{stem}-snyk-oss.json", "Code": f"{stem}-snyk-code.json",
+                        "IaC": f"{stem}-snyk-iac.json"}
             if cfg.get("image"):
-                why = snyk(["container", "test", cfg["image"]], path, products["Container"],
-                           lg("snyk-container"), sev)
-                if why:
-                    notes["Snyk Container"] = why
+                products["Container"] = f"{stem}-snyk-container.json"
+            out["snyk"] = dict(products)
+            if not have("snyk"):
+                for p in products:
+                    notes[f"Snyk {p}"] = "snyk not on PATH"
+            else:
+                log(f"Snyk: {name}")
+                sev = settings["snyk_severity"]
+                # --fail-fast turns a partially scanned --all-projects run into a
+                # failure instead of a complete-looking partial result.
+                oss = cfg.get("snyk_open_source_args") or ["--all-projects", "--fail-fast"]
+                for prod, args in (("Open Source", ["test", *oss]), ("Code", ["code", "test"])):
+                    why = snyk(args, path, products[prod], lg(f"snyk-{prod.split()[0].lower()}"), sev)
+                    if why:
+                        notes[f"Snyk {prod}"] = why
+                state, where = render_helm(cfg, path, lg("helm"))
+                if state == "failed":
+                    notes["Snyk IaC"] = where
+                    _rm(products["IaC"])
+                else:
+                    try:
+                        # snyk iac refuses a target outside cwd, so run inside the render.
+                        why = snyk(["iac", "test", "."], where, products["IaC"], lg("snyk-iac"), sev)
+                        if why:
+                            notes["Snyk IaC"] = why
+                    finally:
+                        if state == "rendered":
+                            shutil.rmtree(where, ignore_errors=True)
+                if cfg.get("image"):
+                    why = snyk(["container", "test", cfg["image"]], path, products["Container"],
+                               lg("snyk-container"), sev)
+                    if why:
+                        notes["Snyk Container"] = why
+        jobs.append(("snyk", job_snyk))
 
     if "trivy" in tools:
-        out["trivy"] = {"Config": f"{stem}-trivy-config.json"}
-        helm = cfg.get("helm")
-        if helm:
-            out["trivy"]["Chart"] = f"{stem}-trivy-chart.json"
-        if not have("trivy"):
-            for t in out["trivy"]:
-                notes[f"Trivy {t}"] = "trivy not on PATH"
-        else:
-            log(f"Trivy: {name}")
-            base = ["config", "--quiet", "--severity", settings["trivy_severity"],
-                    "--format", "json", "--output"]
-            _trivy(base + [out["trivy"]["Config"], path], out["trivy"]["Config"],
-                   lg("trivy-config"), notes, "Trivy Config")
+        def job_trivy(out, notes):
+            out["trivy"] = {"Config": f"{stem}-trivy-config.json"}
+            helm = cfg.get("helm")
             if helm:
-                cmd = base + [out["trivy"]["Chart"]]
-                for v in helm.get("values") or []:
-                    cmd += ["--helm-values", _inside(path, v)]
-                _trivy(cmd + [_inside(path, helm["chart"])], out["trivy"]["Chart"],
-                       lg("trivy-chart"), notes, "Trivy Chart")
+                out["trivy"]["Chart"] = f"{stem}-trivy-chart.json"
+            if not have("trivy"):
+                for t in out["trivy"]:
+                    notes[f"Trivy {t}"] = "trivy not on PATH"
+            else:
+                log(f"Trivy: {name}")
+                base = ["config", "--quiet", "--severity", settings["trivy_severity"],
+                        "--format", "json", "--output"]
+                _trivy(base + [out["trivy"]["Config"], path], out["trivy"]["Config"],
+                       lg("trivy-config"), notes, "Trivy Config")
+                if helm:
+                    cmd = base + [out["trivy"]["Chart"]]
+                    for v in helm.get("values") or []:
+                        cmd += ["--helm-values", _inside(path, v)]
+                    _trivy(cmd + [_inside(path, helm["chart"])], out["trivy"]["Chart"],
+                           lg("trivy-chart"), notes, "Trivy Chart")
+        jobs.append(("trivy", job_trivy))
 
     if "semgrep" in tools:
-        out["semgrep"] = f"{stem}-semgrep.json"
-        if not have("semgrep"):
-            notes["Semgrep"] = "semgrep not on PATH"
-        else:
-            _semgrep(cfg, path, out["semgrep"], lg("semgrep"), notes, settings["semgrep_mode"])
+        def job_semgrep(out, notes):
+            out["semgrep"] = f"{stem}-semgrep.json"
+            if not have("semgrep"):
+                notes["Semgrep"] = "semgrep not on PATH"
+            else:
+                _semgrep(cfg, path, out["semgrep"], lg("semgrep"), notes, settings["semgrep_mode"])
+        jobs.append(("semgrep", job_semgrep))
 
     if "dependabot" in tools:
-        out["dependabot"] = f"{stem}-dependabot.json"
-        if not cfg.get("repo"):
-            notes["Dependabot"] = "no `repo` (owner/name) in config"
-        elif not have("gh"):
-            notes["Dependabot"] = "gh not on PATH"
-        else:
-            log(f"Dependabot: {cfg['repo']}")
-            # Open findings plus waived ones (dismissed, auto-dismissed). `fixed` alerts are
-            # left out on purpose: they are the whole history and are not waivers.
-            with open(out["dependabot"], "w") as fh, open(lg("dependabot"), "w") as err:
-                rc = subprocess.run(_dependabot_cmd(cfg["repo"]), stdout=fh, stderr=err).returncode
-            if rc != 0:
-                notes["Dependabot"] = f"gh api exited {rc}, see logs"
-                _rm(out["dependabot"])
+        def job_dependabot(out, notes):
+            out["dependabot"] = f"{stem}-dependabot.json"
+            if not cfg.get("repo"):
+                notes["Dependabot"] = "no `repo` (owner/name) in config"
+            elif not have("gh"):
+                notes["Dependabot"] = "gh not on PATH"
+            else:
+                log(f"Dependabot: {cfg['repo']}")
+                # Open findings plus waived ones (dismissed, auto-dismissed). `fixed` alerts are
+                # left out on purpose: they are the whole history and are not waivers.
+                with open(out["dependabot"], "w") as fh, open(lg("dependabot"), "w") as err:
+                    rc = subprocess.run(_dependabot_cmd(cfg["repo"]), stdout=fh, stderr=err).returncode
+                if rc != 0:
+                    notes["Dependabot"] = f"gh api exited {rc}, see logs"
+                    _rm(out["dependabot"])
+        jobs.append(("dependabot", job_dependabot))
 
     if "osv" in tools:
-        out["osv"] = {"path": f"{stem}-osv.json"}
-        _osv(cfg, path, out["osv"], lg("osv"), notes, settings)
+        def job_osv(out, notes):
+            out["osv"] = {"path": f"{stem}-osv.json"}
+            _osv(cfg, path, out["osv"], lg("osv"), notes, settings)
+        jobs.append(("osv", job_osv))
 
     if "zizmor" in tools:
-        out["zizmor"] = {"path": f"{stem}-zizmor.json"}
-        _zizmor(path, out["zizmor"], lg("zizmor"), notes, settings)
+        def job_zizmor(out, notes):
+            out["zizmor"] = {"path": f"{stem}-zizmor.json"}
+            _zizmor(path, out["zizmor"], lg("zizmor"), notes, settings)
+        jobs.append(("zizmor", job_zizmor))
 
     if "clamav" in tools:
-        out["clamav"] = f"{stem}-clamav.txt"
-        _clamav(path, out["clamav"], lg("clamav"), notes, settings)
+        def job_clamav(out, notes):
+            out["clamav"] = f"{stem}-clamav.txt"
+            _clamav(path, out["clamav"], lg("clamav"), notes, settings)
+        jobs.append(("clamav", job_clamav))
 
     if "gitleaks" in tools:
-        out["gitleaks"] = f"{stem}-gitleaks.json"
-        _gitleaks(cfg, path, out["gitleaks"], lg("gitleaks"), notes, settings)
+        def job_gitleaks(out, notes):
+            out["gitleaks"] = f"{stem}-gitleaks.json"
+            _gitleaks(cfg, path, out["gitleaks"], lg("gitleaks"), notes, settings)
+        jobs.append(("gitleaks", job_gitleaks))
 
     if "guarddog" in tools:
-        if cfg.get("guarddog"):
-            out["guarddog"] = {}
-            for i, g in enumerate(cfg["guarddog"]):
-                label = g["manifest"]
-                dest = f"{stem}-guarddog-{i}.json"
-                out["guarddog"][label] = {"path": dest, "ecosystem": g["ecosystem"],
-                                          "manifest": g["manifest"]}
-                _guarddog(g, path, dest, lg(f"guarddog-{i}"), notes, f"GuardDog {label}")
-        else:
-            # Still list the source so a missing GuardDog config is not invisible.
-            out["guarddog"] = {"(not configured)": {
-                "path": f"{stem}-guarddog.json", "ecosystem": "", "manifest": "(not configured)"}}
-            notes["GuardDog (not configured)"] = "not configured: no `guarddog` list in this project"
-            out.setdefault("skipped", []).append("GuardDog (not configured)")
+        def job_guarddog(out, notes):
+            if cfg.get("guarddog"):
+                out["guarddog"] = {}
+                for i, g in enumerate(cfg["guarddog"]):
+                    label = g["manifest"]
+                    dest = f"{stem}-guarddog-{i}.json"
+                    out["guarddog"][label] = {"path": dest, "ecosystem": g["ecosystem"],
+                                              "manifest": g["manifest"]}
+                    _guarddog(g, path, dest, lg(f"guarddog-{i}"), notes, f"GuardDog {label}")
+            else:
+                # Still list the source so a missing GuardDog config is not invisible.
+                out["guarddog"] = {"(not configured)": {
+                    "path": f"{stem}-guarddog.json", "ecosystem": "", "manifest": "(not configured)"}}
+                notes["GuardDog (not configured)"] = "not configured: no `guarddog` list in this project"
+                out.setdefault("skipped", []).append("GuardDog (not configured)")
+        jobs.append(("guarddog", job_guarddog))
+    return jobs
 
+
+def _merge(out, notes, part_out, part_notes):
+    """Fold one job's output into the project's, as the serial run wrote it."""
+    for k, v in part_out.items():
+        if k == "skipped":
+            have_ = out.setdefault("skipped", [])
+            have_.extend(x for x in v if x not in have_)
+        else:
+            out[k] = v
+    notes.update(part_notes)
+
+
+def _set_coverage(pr):
+    cfg, path, out = pr["cfg"], pr["path"], pr["out"]
     if cfg.get("coverage"):
         # Relative: a file inside the checkout. Absolute: a file produced elsewhere
         # (a CI artifact, a summary rebuilt from a PR comment); it is only parsed.
