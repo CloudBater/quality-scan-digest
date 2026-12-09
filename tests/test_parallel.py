@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -13,18 +14,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from qsd import runner  # noqa: E402
 
-TOOLS = ("sonarqube", "snyk", "trivy", "semgrep", "dependabot")
+TOOLS = runner.TOOLS          # all of them, so every tool that writes settings["runners"] runs
 STEP = 0.05
+# Missing natively, so those tools fall back to their container: `runners` mixes both values.
+ABSENT = {"clamscan", "zizmor"}
+EXTERNAL = {"gh", "osv-scanner", "zizmor", "clamscan", "gitleaks", "guarddog", "docker"}
 
 
 class FakeTools:
     """Stands in for every scanner; records when each one ran."""
 
-    def __init__(self, fail_tool=None):
+    def __init__(self, fail_tool=None, seed=0):
         self.spans, self.lock, self.fail_tool = [], threading.Lock(), fail_tool
         self.down_calls = 0
+        self.rand = random.Random(seed)      # varied durations shuffle the completion order
 
-    def span(self, tool, seconds=STEP):
+    def span(self, tool, seconds=None):
+        with self.lock:
+            seconds = seconds if seconds is not None else STEP * self.rand.uniform(0.2, 1.8)
         start = time.monotonic()
         time.sleep(seconds)
         with self.lock:
@@ -32,8 +39,24 @@ class FakeTools:
         if tool == self.fail_tool:
             raise RuntimeError(f"{tool} blew up")
 
-    def run(self, cmd, logfile, cwd=None, env=None):
+    def have(self, tool):
+        """`have` takes a varied moment too, so tools reach their writes in a shuffled order."""
+        with self.lock:
+            pause = STEP * self.rand.uniform(0, 0.6)
+        time.sleep(pause)
+        return tool not in ABSENT
+
+    @staticmethod
+    def label(cmd):
+        """The tool a command runs; a container fallback (`docker run <image>`) by its image."""
         tool = os.path.basename(cmd[0])
+        if tool == "docker":
+            return next((t for t in ("clamav", "zizmor", "osv", "gitleaks")
+                         if any(t in str(a) for a in cmd)), "docker")
+        return tool
+
+    def run(self, cmd, logfile, cwd=None, env=None):
+        tool = self.label(cmd)
         with open(logfile, "w") as fh:
             fh.write(f"{tool} ran\n")
         self.span(tool)
@@ -47,10 +70,14 @@ class FakeTools:
 
     def subprocess_run(self, real):
         def fake(cmd, *a, **kw):
-            if cmd[0] != "gh":
+            tool = os.path.basename(cmd[0])
+            if tool not in EXTERNAL:
                 return real(cmd, *a, **kw)
-            self.span("gh")
-            kw["stdout"].write("[]")
+            if kw.get("capture_output"):                  # clamscan --version
+                return subprocess.CompletedProcess(cmd, 0, stdout="ClamAV 1.4.1/27000/Tue\n")
+            self.span(self.label(cmd))
+            if kw.get("stdout") is not None and hasattr(kw["stdout"], "write"):
+                kw["stdout"].write("[]" if tool == "gh" else "{}")
             return subprocess.CompletedProcess(cmd, 0)
         return fake
 
@@ -80,19 +107,21 @@ class FakeTools:
 
 def scan(fake, jobs):
     saved = (runner.run, runner.have, runner.Sonar, subprocess.run)
-    runner.run, runner.have, runner.Sonar = fake.run, (lambda t: True), fake.sonar_class()
+    runner.run, runner.have = fake.run, fake.have
+    runner.Sonar = fake.sonar_class()
     subprocess.run = fake.subprocess_run(saved[3])
     token = os.environ.pop("SEMGREP_APP_TOKEN", None)   # the fixture was written without one
     try:
         with tempfile.TemporaryDirectory() as d:
-            cfg = {"projects": [{"name": "be", "path": ".", "repo": "o/be"},
-                                {"name": "fe", "path": ".", "repo": "o/fe"}]}
+            cfg = {"projects": [{"name": n, "path": ".", "repo": f"o/{n}"}
+                                for n in ("be", "fe", "api", "web")]}
             t0 = time.monotonic()
             manifest, run_dir = runner.scan(cfg, d, os.path.join(d, "o"), tools=TOOLS, jobs=jobs)
             elapsed = time.monotonic() - t0
-            # Paths carry the run directory, which differs per run.
             # A string, so key order counts too: it becomes the order of `sources` in a report.
-            return json.dumps(manifest).replace(run_dir, "RUN"), elapsed
+            # Paths carry the run and temp directories, which differ per run.
+            text = json.dumps(manifest).replace(run_dir, "RUN")
+            return text.replace(os.path.realpath(d), "BASE").replace(d, "BASE"), elapsed
     finally:
         runner.run, runner.have, runner.Sonar, subprocess.run = saved
         if token is not None:
@@ -115,12 +144,47 @@ GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
 
 class Parallel(unittest.TestCase):
     def test_the_manifest_is_what_the_serial_runner_wrote_for_any_jobs(self):
-        # The fixture was written by qsd 0.6.0 (the serial runner) with these fake tools.
+        # Written by qsd 0.6.0, the serial runner, with these fakes: see make_parallel_manifest.py.
         with open(GOLDEN, encoding="utf-8") as fh:
             golden = fh.read().strip()
+        self.assertIn('"runners": {"osv": "native", "zizmor": "container"', golden)  # precondition
         for jobs in (1, 2, 4, 8):
-            with self.subTest(jobs=jobs):
-                self.assertEqual(scan(FakeTools(), jobs)[0], golden)
+            for seed in range(3):
+                with self.subTest(jobs=jobs, seed=seed):
+                    self.assertEqual(scan(FakeTools(seed=seed), jobs)[0], golden)
+
+    def test_a_busy_tool_never_holds_a_worker_another_tool_could_use(self):
+        started = []
+
+        def job(name, seconds):
+            def fn():
+                started.append((name, time.monotonic()))
+                time.sleep(seconds)
+            return fn
+        items = ([("sonarqube", job("sonar", 10 * STEP))]
+                 + [("snyk", job("snyk", STEP)) for _ in range(5)]
+                 + [("trivy", job("trivy", STEP)) for _ in range(2)])
+        # Three workers: SonarQube holds one, Snyk one; the third must go to Trivy rather than
+        # wait for Snyk to be free.
+        runner._run_jobs(items, 3)
+        first_trivy = min(t for n, t in started if n == "trivy")
+        last_snyk = max(t for n, t in started if n == "snyk")
+        self.assertLess(first_trivy, last_snyk)       # trivy did not wait for every snyk run
+
+    def test_after_an_error_nothing_new_starts(self):
+        started = []
+
+        def job(name, fail=False):
+            def fn():
+                started.append(name)
+                time.sleep(STEP)
+                if fail:
+                    raise RuntimeError(name)
+            return fn
+        items = [("a", job("a1", fail=True)), ("a", job("a2")), ("b", job("b1"))]
+        with self.assertRaisesRegex(RuntimeError, "a1"):
+            runner._run_jobs(items, 2)
+        self.assertNotIn("a2", started)
 
     def test_jobs_1_runs_nothing_at_the_same_time(self):
         fake = FakeTools()
@@ -136,8 +200,8 @@ class Parallel(unittest.TestCase):
         self.assertEqual(same, [])
         # Every tool ran for both projects (SonarQube: one start, two scans, two waits).
         ran = [t for t, *_ in fake.spans]
-        for tool in ("snyk", "trivy", "semgrep", "gh"):
-            self.assertGreaterEqual(ran.count(tool), 2, tool)
+        for tool in ("snyk", "trivy", "semgrep", "gh", "osv-scanner", "gitleaks", "clamav", "zizmor"):
+            self.assertGreaterEqual(ran.count(tool), 4, tool)
 
     def test_parallel_is_faster(self):
         _, serial = scan(FakeTools(), 1)

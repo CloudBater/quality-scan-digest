@@ -19,11 +19,11 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from importlib import resources
 
 from .model import safe_name
@@ -565,16 +565,23 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
             skipped = ({}, {})
             _register_skipped(*skipped, tools, pr["cfg"], os.path.join(raw, pr["name"]))
             parts[pr["name"]].append(skipped)
-        by_tool = {}
+        by_tool, job_settings = {}, []
         for pr in projects:
             for tool, job in _project_jobs(pr, raw, logs, tools, settings):
                 part = ({}, {})
                 parts[pr["name"]].append(part)
-                by_tool.setdefault(tool, []).append((tool, lambda job=job, part=part: job(*part)))
+                # Tools record which runner they used in settings["runners"]: a private copy
+                # per job, folded back below in the serial order.
+                mine = {**settings, "runners": {}}
+                job_settings.append(mine)
+                by_tool.setdefault(tool, []).append(
+                    (tool, lambda job=job, part=part, mine=mine: job(*part, mine)))
         # Tool-major order, so the first free workers go to different tools.
         for tool in TOOLS:
             items += by_tool.get(tool, [])
         _run_jobs(items, jobs)
+        for mine in job_settings:
+            settings["runners"].update(mine["runners"])
         for pr in projects:
             out = pr["out"]
             for part_out, part_notes in parts[pr["name"]]:
@@ -596,20 +603,38 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
 
 
 def _run_jobs(items, jobs):
-    """Run (tool, fn) items, at most `jobs` at once and one per tool; re-raise the first error."""
+    """Run (tool, fn) items, at most `jobs` at once and one per tool; re-raise the first error.
+
+    A job is started only when its tool is free, so no worker sits blocked waiting for one.
+    After an error nothing new starts; the jobs already running finish, then it is raised.
+    """
     if jobs <= 1:
         for _, fn in items:
             fn()
         return
-    locks = {tool: threading.Lock() for tool, _ in items}
-
-    def call(tool, fn):
-        with locks[tool]:
-            fn()
+    queues = {}
+    for tool, fn in items:
+        queues.setdefault(tool, deque()).append(fn)
+    running, error = {}, None
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(call, tool, fn) for tool, fn in items]
-        for f in futures:
-            f.result()
+        while True:
+            if error is None:
+                busy = set(running.values())
+                for tool, queue in queues.items():
+                    if len(running) >= jobs:
+                        break
+                    if queue and tool not in busy:
+                        running[pool.submit(queue.popleft())] = tool
+                        busy.add(tool)
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for f in done:
+                del running[f]
+                if error is None and f.exception() is not None:
+                    error = f.exception()
+    if error is not None:
+        raise error
 
 
 def _sonar_lane(projects, raw, logs, parts, box):
@@ -656,7 +681,8 @@ def _sonar_lane(projects, raw, logs, parts, box):
 
 
 def _project_jobs(pr, raw, logs, tools, settings):
-    """One (tool, job) per enabled tool. A job writes only into the `out` and `notes` it is given."""
+    """One (tool, job) per enabled tool. A job writes only into the `out`, `notes` and `settings`
+    it is given, never into shared state."""
     cfg, path, name = pr["cfg"], pr["path"], pr["name"]
     stem = os.path.join(raw, name)
 
@@ -666,7 +692,7 @@ def _project_jobs(pr, raw, logs, tools, settings):
     jobs = []
 
     if "snyk" in tools:
-        def job_snyk(out, notes):
+        def job_snyk(out, notes, settings):
             products = {"Open Source": f"{stem}-snyk-oss.json", "Code": f"{stem}-snyk-code.json",
                         "IaC": f"{stem}-snyk-iac.json"}
             if cfg.get("image"):
@@ -706,7 +732,7 @@ def _project_jobs(pr, raw, logs, tools, settings):
         jobs.append(("snyk", job_snyk))
 
     if "trivy" in tools:
-        def job_trivy(out, notes):
+        def job_trivy(out, notes, settings):
             out["trivy"] = {"Config": f"{stem}-trivy-config.json"}
             helm = cfg.get("helm")
             if helm:
@@ -729,7 +755,7 @@ def _project_jobs(pr, raw, logs, tools, settings):
         jobs.append(("trivy", job_trivy))
 
     if "semgrep" in tools:
-        def job_semgrep(out, notes):
+        def job_semgrep(out, notes, settings):
             out["semgrep"] = f"{stem}-semgrep.json"
             if not have("semgrep"):
                 notes["Semgrep"] = "semgrep not on PATH"
@@ -738,7 +764,7 @@ def _project_jobs(pr, raw, logs, tools, settings):
         jobs.append(("semgrep", job_semgrep))
 
     if "dependabot" in tools:
-        def job_dependabot(out, notes):
+        def job_dependabot(out, notes, settings):
             out["dependabot"] = f"{stem}-dependabot.json"
             if not cfg.get("repo"):
                 notes["Dependabot"] = "no `repo` (owner/name) in config"
@@ -756,31 +782,31 @@ def _project_jobs(pr, raw, logs, tools, settings):
         jobs.append(("dependabot", job_dependabot))
 
     if "osv" in tools:
-        def job_osv(out, notes):
+        def job_osv(out, notes, settings):
             out["osv"] = {"path": f"{stem}-osv.json"}
             _osv(cfg, path, out["osv"], lg("osv"), notes, settings)
         jobs.append(("osv", job_osv))
 
     if "zizmor" in tools:
-        def job_zizmor(out, notes):
+        def job_zizmor(out, notes, settings):
             out["zizmor"] = {"path": f"{stem}-zizmor.json"}
             _zizmor(path, out["zizmor"], lg("zizmor"), notes, settings)
         jobs.append(("zizmor", job_zizmor))
 
     if "clamav" in tools:
-        def job_clamav(out, notes):
+        def job_clamav(out, notes, settings):
             out["clamav"] = f"{stem}-clamav.txt"
             _clamav(path, out["clamav"], lg("clamav"), notes, settings)
         jobs.append(("clamav", job_clamav))
 
     if "gitleaks" in tools:
-        def job_gitleaks(out, notes):
+        def job_gitleaks(out, notes, settings):
             out["gitleaks"] = f"{stem}-gitleaks.json"
             _gitleaks(cfg, path, out["gitleaks"], lg("gitleaks"), notes, settings)
         jobs.append(("gitleaks", job_gitleaks))
 
     if "guarddog" in tools:
-        def job_guarddog(out, notes):
+        def job_guarddog(out, notes, settings):
             if cfg.get("guarddog"):
                 out["guarddog"] = {}
                 for i, g in enumerate(cfg["guarddog"]):

@@ -12,8 +12,10 @@ All notable changes to this project are documented here. The format follows
   other tool for every project is a job. Two runs of the same tool never overlap, so a scanner's
   API and local cache see the same load as before. Each job writes into its own result, merged
   afterwards in the serial order: the manifest and report are identical for any `--jobs`
-  (checked against a manifest written by 0.6.0). A tool that crashes still fails the scan, and
-  SonarQube is still torn down.
+  (checked against a manifest written by 0.6.0, regenerable with
+  `tests/fixtures/make_parallel_manifest.py`). A job starts only when its tool is free, so a
+  tool with many projects never holds every worker. A tool that crashes still fails the scan:
+  nothing new starts, the running jobs finish, and SonarQube is torn down.
 
 ## [0.6.0] - 2026-12-09
 
