@@ -92,6 +92,9 @@ def main(argv=None):
                    help="each run gets a fresh run-<timestamp>/ inside it")
     s.add_argument("--tools", default=",".join(TOOLS),
                    help=f"comma list, default all: {','.join(TOOLS)}")
+    s.add_argument("--jobs", type=int, default=4,
+                   help="tools run at the same time (never two runs of one tool); "
+                        "1 runs them one after another (default 4)")
     _common(s)
 
     d = sub.add_parser("digest", help="merge existing scanner outputs listed in a manifest")
@@ -134,7 +137,7 @@ def main(argv=None):
                 # Through the config, so the same checkout check applies as for the config key.
                 config["ignore_file"] = os.path.abspath(a.ignore_file)
             manifest, run_dir = scan(config, os.path.dirname(os.path.abspath(a.config)),
-                                     os.path.abspath(a.out_dir), a.release, tools)
+                                     os.path.abspath(a.out_dir), a.release, tools, jobs=a.jobs)
             manifest["settings"]["dedup"] = ",".join(a.dedup) or "none"
             with open(os.path.join(run_dir, "manifest.json"), "w", encoding="utf-8") as fh:
                 json.dump(manifest, fh, indent=1)
