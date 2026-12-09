@@ -151,6 +151,16 @@ track  ref=GHSA-xxxx-xxxx-xxxx loc="*: example-package@1.2.3" ticket=PROJ-123 un
 
 它不取代各工具自己的抑制功能（那些計入 `sources.*.suppressed`）。
 
+### 修改豁免檔不必重掃
+
+被豁免的問題會留在 `findings` 裡，所以報告本身已經有豁免行比對需要的所有欄位。改了豁免檔之後，直接套到存下來的報告即可，不必重掃：
+
+```bash
+qsd rewaive report.json --ignore-file .qsdignore --json-out report.json --html-out report.html
+```
+
+結果和「用新的豁免檔重新 digest 原始輸出」完全一樣：每筆問題的 `waiver`、各專案的數字和 `waivers` 區塊都會重算；拿掉一行 `ignore`，那筆問題就會重新計入。問題本身、來源、去重統計、`generated_at` 和 `generator` 都保留掃描時的值；`waivers.reapplied_at` 與 `waivers.reapplied_by` 記錄這次重新套用。需要 schema 1.2 的報告（qsd 0.5 以後），結束代碼與 `digest` 相同（預設在必要來源不完整或豁免行有錯時為 `2`，`--lenient` 放行），報告或豁免檔無效時不寫出任何檔案。想要之後重新套用豁免的話，請保留每次掃描的 JSON 報告：它不含程式碼片段，原始工具輸出才有。
+
 ## 輸出格式
 
 [`schema/report.schema.json`](schema/report.schema.json) 定義了輸出內容：

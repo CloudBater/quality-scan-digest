@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- **`qsd rewaive`: change waivers without rescanning.** `qsd rewaive report.json --ignore-file F
+  --json-out out.json` re-applies a waiver file to a saved schema 1.2 report and gives the same
+  result as a digest of the original outputs with that file: every finding's `waiver`, the
+  per-project counts and the `waivers` block are recomputed, so a removed `ignore` counts its
+  finding again and stale or over-broad lines are reported as usual. Findings, sources, dedup
+  stats, `generated_at` and `generator` keep the scan's values. Exit codes match `digest`.
+- `waivers.reapplied_at` and `waivers.reapplied_by` (optional, schema 1.2): when and by which qsd
+  version a report was re-waived.
+
 ## [0.5.1] - 2026-11-18
 
 ### Fixed

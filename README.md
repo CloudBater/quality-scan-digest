@@ -227,6 +227,24 @@ security findings of CRITICAL or HIGH with neither a waiver nor a ticket.
 
 It does not replace the tools' own suppressions (counted under `sources.*.suppressed`).
 
+### Changing waivers without rescanning
+
+Because a waived finding stays in `findings`, a report already holds everything a waiver line
+matches on. Re-apply an edited file to a saved report instead of rescanning:
+
+```bash
+qsd rewaive report.json --ignore-file .qsdignore --json-out report.json --html-out report.html
+```
+
+The result is the same as a digest of the original outputs with the new file: every finding's
+`waiver`, the per-project counts and the `waivers` block are recomputed, and an `ignore` you
+remove brings its finding back into the counts. Findings, sources, dedup stats, `generated_at` and
+`generator` stay the scan's; `waivers.reapplied_at` and `waivers.reapplied_by` record the rerun.
+It needs a schema 1.2 report (qsd 0.5 or later), exits like `digest` (`2` by default on an
+incomplete required source or a waiver error, `--lenient` to allow) and writes nothing when the
+report or the waiver file is invalid. Keep the JSON report of every scan you may want to re-waive:
+it holds no code snippets, unlike the raw tool outputs.
+
 ## Output
 
 [`schema/report.schema.json`](schema/report.schema.json) describes the payload:

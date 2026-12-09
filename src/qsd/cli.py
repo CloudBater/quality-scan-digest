@@ -1,4 +1,4 @@
-"""qsd scan | qsd digest"""
+"""qsd scan | qsd digest | qsd rewaive"""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ import sys
 from . import __version__
 from .dedup import ALL_PASSES, DEFAULT_PASSES
 from .html_report import render
-from .report import ManifestError, build_payload
+from .report import ManifestError, build_payload, rewaive
 from .runner import TOOLS, ConfigError, scan
 from .waivers import WaiverError
 
@@ -101,6 +101,18 @@ def main(argv=None):
     d.add_argument("--release", default=None, help="override the manifest's version label")
     _common(d)
 
+    w = sub.add_parser("rewaive",
+                       help="re-apply a waiver file to an existing report, without rescanning")
+    w.add_argument("report", help="a qsd report.json (schema 1.2)")
+    w.add_argument("--ignore-file", required=True,
+                   help="waiver file (.qsdignore); never read from a scanned checkout")
+    w.add_argument("--json-out", required=True, help="may be the input report itself")
+    w.add_argument("--html-out", default="", help="also write a self-contained HTML report")
+    w.add_argument("--strict", action=argparse.BooleanOptionalAction, default=None,
+                   help="exit 2 unless every required source was collected completely and no "
+                        "waiver line has an error (default)")
+    w.add_argument("--lenient", action="store_true", help="alias for --no-strict")
+
     a = ap.parse_args(argv)
     if a.lenient and a.strict:
         ap.error("--strict and --lenient contradict each other")
@@ -129,6 +141,15 @@ def main(argv=None):
             payload = build_payload(manifest, "", a.dedup)
             counts = _write(payload, os.path.join(run_dir, "report.json"),
                             os.path.join(run_dir, "report.html"))
+        elif a.cmd == "rewaive":
+            try:
+                with open(a.report, encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            except (OSError, ValueError) as exc:
+                raise ManifestError(f"cannot read the report {a.report!r} "
+                                    f"({exc.__class__.__name__})") from exc
+            payload = rewaive(payload, os.path.abspath(a.ignore_file))
+            counts = _write(payload, a.json_out, a.html_out)
         else:
             with open(a.manifest, encoding="utf-8") as fh:
                 manifest = json.load(fh)
