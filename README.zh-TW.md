@@ -60,7 +60,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 
 每次執行都會建立一個全新、僅限本人存取（`0700`）的目錄 `qsd-out/run-<時間>-<id>/`，內含 `report.json`、`report.html`、`manifest.json`、`raw/` 底下各工具的原始輸出，以及 `logs/` 底下各工具的紀錄。**請把這個目錄當成機密**：原始輸出和紀錄裡有程式碼片段，以及關於你系統的掃描結果。
 
-**工具會同時執行**：`--jobs 4`（預設）最多同時跑四個工具（包含 SonarQube），但同一個工具絕不會同時跑兩次，所以各掃描器的 API 與本機快取負載和以前一樣。報告內容與 `--jobs` 無關；`--jobs 1` 則是一個接一個跑。
+**工具會同時執行**：`--jobs 4`（預設）最多同時跑四個工具（包含 SonarQube），但同一個工具絕不會同時跑兩次，所以各掃描器的 API 與本機快取負載和以前一樣。報告內容與 `--jobs` 無關；`--jobs 1` 則是一個接一個跑。此時 SonarQube、Semgrep 與 Snyk 會同時執行：在筆電上請給 Docker 足夠記憶體（SonarQube 約需 4–5 GB），若有工具因記憶體不足被終止（會顯示為缺口而非錯誤），改用 `--jobs 1` 或 `2`。不同工具的進度訊息會交錯，各工具完整的 log 在 `logs/`。按 Ctrl-C 會讓每個工具在下一步停下，並且仍會關閉 SonarQube。
 
 用 `--tools snyk,trivy,clamav` 可以只跑部分工具。設定檔中的路徑以設定檔所在位置為基準，且不能指到專案外面。範例見 [`examples/qsd.example.json`](examples/qsd.example.json)：
 

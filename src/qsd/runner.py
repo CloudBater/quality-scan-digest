@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -94,16 +95,40 @@ SEMGREP_MODES = ("auto", "ci", "public")
 
 
 def log(msg):
-    print(f"==> {msg}", file=sys.stderr)
+    sys.stderr.write(f"==> {msg}\n")       # one write per line: jobs log from several threads
 
 
 def warn(msg):
-    print(f"WARNING: {msg}", file=sys.stderr)
+    sys.stderr.write(f"WARNING: {msg}\n")
+
+
+# Set on Ctrl-C or a job's error: running jobs stop at their next subprocess or poll.
+_STOP = threading.Event()
+
+
+class Stopped(BaseException):
+    """A job stopped because the scan is stopping. BaseException: no tool handler swallows it."""
+
+
+def _checkpoint():
+    if _STOP.is_set():
+        raise Stopped()
+
+
+def _pause(seconds):
+    if _STOP.wait(seconds):
+        raise Stopped()
+
+
+def _subprocess_run(*args, **kwargs):
+    _checkpoint()
+    return subprocess.run(*args, **kwargs)
 
 
 def run(cmd, logfile, cwd=None, env=None):
     with open(logfile, "w", encoding="utf-8") as fh:
-        return subprocess.run(cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT).returncode
+        return _subprocess_run(cmd, cwd=cwd, env=env, stdout=fh,
+                               stderr=subprocess.STDOUT).returncode
 
 
 def have(tool):
@@ -351,7 +376,7 @@ class Sonar:
                         break
             except (OSError, ValueError):
                 pass
-            time.sleep(5)
+            _pause(5)
         else:
             raise SonarError("SonarQube never reached UP")
         # The image's documented first-boot login mints a user token (an analysis
@@ -405,7 +430,7 @@ class Sonar:
                 if current != "SUCCESS":
                     raise SonarError(f"compute engine finished {current}")
                 return
-            time.sleep(5)
+            _pause(5)
         raise SonarError("compute engine did not finish in time")
 
     def export(self, key, raw):
@@ -480,7 +505,7 @@ def render_helm(proj, root, logfile):
     for v in helm.get("values") or []:
         cmd += ["-f", _inside(root, v)]
     with open(os.path.join(dest, "chart.yaml"), "w") as out, open(logfile, "w") as err:
-        if subprocess.run(cmd, stdout=out, stderr=err).returncode != 0:
+        if _subprocess_run(cmd, stdout=out, stderr=err).returncode != 0:
             shutil.rmtree(dest, ignore_errors=True)
             return "failed", "helm template failed, see logs"
     extra = helm.get("extra_manifests")
@@ -550,6 +575,7 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
 
     shim = _python_shim() if "snyk" in tools else None
     sonar_box = []
+    _STOP.clear()
     try:
         # Per project, in the order the serial run wrote them: SonarQube, the stubs for
         # skipped tools, then each tool.
@@ -588,6 +614,7 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
                 _merge(out, out["notes"], part_out, part_notes)
             _set_coverage(pr)
     finally:
+        _STOP.clear()                       # every job has ended: teardown must run
         sonar = sonar_box[0] if sonar_box else None
         if sonar:
             sonar.down()
@@ -606,7 +633,8 @@ def _run_jobs(items, jobs):
     """Run (tool, fn) items, at most `jobs` at once and one per tool; re-raise the first error.
 
     A job is started only when its tool is free, so no worker sits blocked waiting for one.
-    After an error nothing new starts; the jobs already running finish, then it is raised.
+    On an error or Ctrl-C nothing new starts and running jobs stop at their next subprocess
+    or poll; this returns only once every job has ended, so teardown never races a job.
     """
     if jobs <= 1:
         for _, fn in items:
@@ -616,23 +644,32 @@ def _run_jobs(items, jobs):
     for tool, fn in items:
         queues.setdefault(tool, deque()).append(fn)
     running, error = {}, None
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
         while True:
-            if error is None:
-                busy = set(running.values())
-                for tool, queue in queues.items():
-                    if len(running) >= jobs:
-                        break
-                    if queue and tool not in busy:
-                        running[pool.submit(queue.popleft())] = tool
-                        busy.add(tool)
-            if not running:
-                break
-            done, _ = wait(running, return_when=FIRST_COMPLETED)
-            for f in done:
-                del running[f]
-                if error is None and f.exception() is not None:
-                    error = f.exception()
+            try:
+                if error is None:
+                    busy = set(running.values())
+                    for tool, queue in queues.items():
+                        if len(running) >= jobs:
+                            break
+                        if queue and tool not in busy:
+                            running[pool.submit(queue.popleft())] = tool
+                            busy.add(tool)
+                if not running:
+                    break
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for f in done:
+                    del running[f]
+                    if error is None and f.exception() is not None:
+                        error = f.exception()
+                        _STOP.set()
+            except BaseException as exc:    # Ctrl-C lands in this (the main) thread
+                if error is None:
+                    error = exc
+                _STOP.set()
+    finally:
+        pool.shutdown(wait=True)
     if error is not None:
         raise error
 
@@ -775,7 +812,7 @@ def _project_jobs(pr, raw, logs, tools, settings):
                 # Open findings plus waived ones (dismissed, auto-dismissed). `fixed` alerts are
                 # left out on purpose: they are the whole history and are not waivers.
                 with open(out["dependabot"], "w") as fh, open(lg("dependabot"), "w") as err:
-                    rc = subprocess.run(_dependabot_cmd(cfg["repo"]), stdout=fh, stderr=err).returncode
+                    rc = _subprocess_run(_dependabot_cmd(cfg["repo"]), stdout=fh, stderr=err).returncode
                 if rc != 0:
                     notes["Dependabot"] = f"gh api exited {rc}, see logs"
                     _rm(out["dependabot"])
@@ -984,7 +1021,7 @@ def _clamav(path, out, logfile, notes, settings=None):
     with open(out, "w", encoding="utf-8") as fh, open(logfile, "w") as err:
         fh.write(f"# qsd clamav {'native' if native else CLAMAV_IMAGE}\n")
         fh.flush()
-        rc = subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=err).returncode
+        rc = _subprocess_run(cmd, cwd=cwd, stdout=fh, stderr=err).returncode
     # 0 clean, 1 found; 2 is an error and its partial output would read as clean.
     if rc not in (0, 1):
         notes["ClamAV"] = f"clamscan exited {rc}, see logs"
@@ -1010,7 +1047,7 @@ def _guarddog(g, path, out, logfile, notes, source):
     manifest = _inside(path, g["manifest"])
     log(f"GuardDog: {g['ecosystem']} {g['manifest']}")
     with open(out, "w") as fh, open(logfile, "w") as err:
-        rc = subprocess.run(["guarddog", g["ecosystem"], "verify", manifest,
+        rc = _subprocess_run(["guarddog", g["ecosystem"], "verify", manifest,
                              "--output-format", "json"], stdout=fh, stderr=err).returncode
     if rc != 0 or not _nonempty(out):
         notes[source] = f"guarddog exited {rc}, see logs"
@@ -1089,7 +1126,7 @@ def _gitleaks(cfg, path, out, logfile, notes, settings=None):
         settings.setdefault("runners", {})["gitleaks"] = runner
     if target:
         with open(target, "w") as fh, open(logfile, "w") as err:
-            rc = subprocess.run(cmd, stdout=fh, stderr=err).returncode
+            rc = _subprocess_run(cmd, stdout=fh, stderr=err).returncode
     else:
         rc = run(cmd, logfile)
     if rc != 0 or not _nonempty(out):
@@ -1111,7 +1148,7 @@ def _native_or_container(tool, image, path, args, target_args):
 
 def _capture(cmd, out, logfile):
     with open(out, "w") as fh, open(logfile, "w") as err:
-        return subprocess.run(cmd, stdout=fh, stderr=err).returncode
+        return _subprocess_run(cmd, stdout=fh, stderr=err).returncode
 
 
 def _log_has(logfile, text):

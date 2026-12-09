@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,12 +25,15 @@ EXTERNAL = {"gh", "osv-scanner", "zizmor", "clamscan", "gitleaks", "guarddog", "
 class FakeTools:
     """Stands in for every scanner; records when each one ran."""
 
-    def __init__(self, fail_tool=None, seed=0):
+    def __init__(self, fail_tool=None, seed=0, up_error=None, sonar_steps=STEP):
         self.spans, self.lock, self.fail_tool = [], threading.Lock(), fail_tool
-        self.down_calls = 0
+        self.down_calls, self.down_at, self.up_error = 0, None, up_error
+        self.sonar_steps = sonar_steps
         self.rand = random.Random(seed)      # varied durations shuffle the completion order
 
     def span(self, tool, seconds=None):
+        # Where the real run() checks whether the scan is stopping (absent before 0.7.0).
+        getattr(runner, "_checkpoint", lambda: None)()
         with self.lock:
             seconds = seconds if seconds is not None else STEP * self.rand.uniform(0.2, 1.8)
         start = time.monotonic()
@@ -90,18 +94,21 @@ class FakeTools:
 
             def up(self):
                 tools.span("sonar-up", 4 * STEP)
+                if tools.up_error:
+                    raise tools.up_error
 
             def scan(self, path, key, logfile, extra=()):
-                tools.span("sonar-scan")
+                tools.span("sonar-scan", tools.sonar_steps)
 
             def wait(self, key):
-                tools.span("sonar-wait")
+                tools.span("sonar-wait", tools.sonar_steps)
 
             def export(self, key, raw):
                 return {"issues": os.path.join(raw, f"sonar-{key}-issues.json")}
 
             def down(self):
                 tools.down_calls += 1
+                tools.down_at = time.monotonic()
         return FakeSonar
 
 
@@ -168,8 +175,8 @@ class Parallel(unittest.TestCase):
         # wait for Snyk to be free.
         runner._run_jobs(items, 3)
         first_trivy = min(t for n, t in started if n == "trivy")
-        last_snyk = max(t for n, t in started if n == "snyk")
-        self.assertLess(first_trivy, last_snyk)       # trivy did not wait for every snyk run
+        second_snyk = sorted(t for n, t in started if n == "snyk")[1]
+        self.assertLess(first_trivy, second_snyk)     # trivy started beside the first snyk run
 
     def test_after_an_error_nothing_new_starts(self):
         started = []
@@ -215,6 +222,42 @@ class Parallel(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "trivy blew up"):
                     scan(fake, jobs)
                 self.assertEqual(fake.down_calls, 1)
+
+    def test_sonarqube_is_torn_down_when_it_fails_to_start(self):
+        for error in (runner.SonarError("never reached UP"), RuntimeError("compose crashed")):
+            for jobs in (1, 4):
+                with self.subTest(error=type(error).__name__, jobs=jobs):
+                    fake = FakeTools(up_error=error)
+                    if isinstance(error, runner.SonarError):
+                        scan(fake, jobs)                    # a gap, not a crash
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "compose crashed"):
+                            scan(fake, jobs)
+                    self.assertEqual(fake.down_calls, 1)
+
+    def test_ctrl_c_stops_running_jobs_before_teardown(self):
+        # A long SonarQube lane: without the stop it would run ~40 steps after Ctrl-C.
+        fake = FakeTools(sonar_steps=10 * STEP)
+        timer = threading.Timer(6 * STEP, os.kill, (os.getpid(), signal.SIGINT))
+        start = time.monotonic()
+        timer.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                scan(fake, 4)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - start, 30 * STEP)
+        self.assertEqual(fake.down_calls, 1)
+        last_end = max(end for _, _, end in fake.spans)
+        self.assertLessEqual(last_end, fake.down_at)  # no job still running at teardown
+
+    def test_an_error_stops_the_sonarqube_lane_early(self):
+        fake = FakeTools(fail_tool="trivy", sonar_steps=10 * STEP)
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "trivy blew up"):
+            scan(fake, 4)
+        self.assertLess(time.monotonic() - start, 30 * STEP)
+        self.assertLessEqual(max(end for _, _, end in fake.spans), fake.down_at)
 
     def test_jobs_must_be_a_positive_integer(self):
         for bad in (0, -1, "4", 1.5):

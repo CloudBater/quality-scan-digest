@@ -7,15 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [0.7.0] - 2026-12-09
 
 ### Changed
-- **`qsd scan` runs tools side by side** (`--jobs N`, default 4; `--jobs 1` is the previous,
-  one-after-another behaviour). SonarQube (start, scans, compute engine) is one lane and every
+- **`qsd scan` runs tools side by side** (`--jobs N`, default 4; `--jobs 1` runs one tool at a
+  time, tool by tool across projects, with the same manifest as before). SonarQube (start, scans, compute engine) is one lane and every
   other tool for every project is a job. Two runs of the same tool never overlap, so a scanner's
   API and local cache see the same load as before. Each job writes into its own result, merged
   afterwards in the serial order: the manifest and report are identical for any `--jobs`
   (checked against a manifest written by 0.6.0, regenerable with
   `tests/fixtures/make_parallel_manifest.py`). A job starts only when its tool is free, so a
-  tool with many projects never holds every worker. A tool that crashes still fails the scan:
-  nothing new starts, the running jobs finish, and SonarQube is torn down.
+  tool with many projects never holds every worker. A tool that crashes, or Ctrl-C, stops the
+  scan: nothing new starts, running jobs stop at their next subprocess or SonarQube poll, and
+  SonarQube is torn down only once every job has ended.
 
 ## [0.6.0] - 2026-12-09
 
