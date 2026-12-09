@@ -669,5 +669,109 @@ class Cli(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+
+def strip_volatile(p):
+    """A report without the fields that only say when it was written."""
+    p = json.loads(json.dumps(p))
+    p.pop("generated_at", None)
+    for k in ("reapplied_at", "reapplied_by"):
+        (p.get("waivers") or {}).pop(k, None)
+    return p
+
+
+class Rewaive(unittest.TestCase):
+    """`qsd rewaive` must give exactly what a digest with the new file gives."""
+
+    FILES = {
+        "none": "",
+        "ignore": f"ignore {SMELL} loc={SMELL_LOC} expect=1 {OK}\n",
+        "track": lines(f"track {HIGH_IAC} {OK} ticket=P-9"),
+        "both": lines(f"ignore {SMELL} {OK}", f"track {HIGH_IAC} {OK} ticket=P-9"),
+        "stale": lines(f"ignore ref=NO-SUCH-RULE {OK}", f"track {HIGH_IAC} {OK} ticket=P-9"),
+        "over-broad": lines(f"ignore src=Semgrep {OK} ticket=P-1 expect=1"),
+        "expired": lines(f'ignore {SMELL} reason="why" until=2026-11-17'),
+    }
+
+    def rewaive(self, payload, text, today=TODAY):
+        from qsd.report import rewaive
+        return rewaive(json.loads(json.dumps(payload)), tmpfile(text), today=today)
+
+    def test_every_file_to_every_file_equals_a_fresh_digest(self):
+        for a_name, a in self.FILES.items():
+            first = build(a)
+            for b_name, b in self.FILES.items():
+                with self.subTest(start=a_name, then=b_name):
+                    want = strip_volatile(build(b))
+                    got = strip_volatile(self.rewaive(first, b))
+                    want["waivers"].pop("file"), got["waivers"].pop("file")   # temp names differ
+                    self.assertEqual(got, want)
+
+    def test_a_removed_ignore_brings_the_finding_back_into_the_counts(self):
+        ignored = build(self.FILES["ignore"])
+        p = self.rewaive(ignored, "")
+        (row,) = by_ref(p, "python.lang.best-practice.open-never-closed")
+        self.assertIsNone(row["waiver"])
+        self.assertEqual(p["generated_from"][0]["waived"], 0)
+        self.assertEqual(p["generated_from"][0]["findings"],
+                         build("")["generated_from"][0]["findings"])
+
+    def test_it_records_the_rerun_and_keeps_the_scan_identity(self):
+        first = build("")
+        p = self.rewaive(first, self.FILES["track"])
+        self.assertEqual(p["generated_at"], first["generated_at"])
+        self.assertEqual(p["generator"], first["generator"])
+        self.assertIn("reapplied_at", p["waivers"])
+        self.assertEqual(p["waivers"]["sha256"],
+                         hashlib.sha256(self.FILES["track"].encode()).hexdigest())
+
+    def test_it_refuses_what_is_not_a_schema_1_2_report(self):
+        from qsd.report import ManifestError
+        good = build("")
+        for broken in ({**good, "schema_version": "1.1"}, {**good, "findings": {}},
+                       {**good, "findings": [{"src": "Snyk"}]}, [], None):
+            with self.subTest(broken=str(broken)[:40]):
+                with self.assertRaises(ManifestError):
+                    self.rewaive(broken, "")
+
+
+class RewaiveCli(unittest.TestCase):
+    run_cli = Cli.run_cli
+
+    def report(self, text=""):
+        out = os.path.join(tempfile.mkdtemp(), "r.json")
+        m = Cli.complete_manifest(self)
+        r = self.run_cli("digest", m, "--json-out", out, "--ignore-file", tmpfile(text))
+        self.assertEqual(r.returncode, 0, r.stderr)                    # precondition
+        return out
+
+    def test_rewrites_the_report_in_place(self):
+        path = self.report()
+        r = self.run_cli("rewaive", path, "--ignore-file",
+                         tmpfile(f"ignore {SMELL} {OK} expect=1\n"), "--json-out", path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 ignored, 0 tracked", r.stderr)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh)["generated_from"][0]["waived"], 1)
+
+    def test_strict_exits_2_on_a_waiver_error_and_lenient_does_not(self):
+        path = self.report()
+        bad = tmpfile(f"ignore src=Semgrep {OK} ticket=P-1 expect=1\n")
+        for flags, code in (((), 2), (("--lenient",), 0)):
+            with self.subTest(flags=flags):
+                out = os.path.join(tempfile.mkdtemp(), "o.json")
+                r = self.run_cli("rewaive", path, "--ignore-file", bad, "--json-out", out, *flags)
+                self.assertEqual(r.returncode, code, r.stderr)
+
+    def test_a_bad_waiver_file_or_report_writes_nothing(self):
+        path = self.report()
+        for report, text in ((path, "ignore nonsense\n"), (tmpfile("{", ".json"), "")):
+            with self.subTest(report=report):
+                out = os.path.join(tempfile.mkdtemp(), "o.json")
+                r = self.run_cli("rewaive", report, "--ignore-file", tmpfile(text),
+                                 "--json-out", out)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertFalse(os.path.exists(out))
+
+
 if __name__ == "__main__":
     unittest.main()

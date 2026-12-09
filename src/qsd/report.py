@@ -263,6 +263,37 @@ def _assign_tracks(rows):
         r.pop("_track", None)
 
 
+def _summarize(summaries, rows):
+    """(Re)compute each project's counts from `rows`, which already carry their `waiver`."""
+    for s in summaries:
+        everything = [r for r in rows if r["project_id"] == s["project_id"]]
+        # An `ignore` row stays in `findings` but is not counted; a `track` row is counted.
+        mine = [r for r in everything if not (r["waiver"] and r["waiver"]["status"] == "ignore")]
+        sec = [r for r in mine if is_security(r)]
+        by_source = {}
+        for r in mine:
+            for src in r["by"]:
+                by_source[src] = by_source.get(src, 0) + 1
+        s.update({
+            "findings": len(mine),
+            "security": len(sec),
+            "sec_crit_high": sum(1 for r in sec if r["rank"] <= 1),
+            # Unrated security (sev "—", rank 5) is invisible from the crit/high gate.
+            "sec_unrated": sum(1 for r in sec if r["rank"] >= 5),
+            "malware": sum(1 for r in mine if is_malware(r)),
+            "waived": len(everything) - len(mine),
+            "tracked": sum(1 for r in mine if r["waiver"]),
+            # Security HIGH or above that has neither a waiver nor a ticket.
+            "untracked_crit_high": sum(1 for r in sec if r["rank"] <= 1 and not r["waiver"]),
+            # Sightings per scanner: a merged row counts under each, so these do not sum.
+            "by_source": by_source,
+            # Kept for consumers of the original payload shape.
+            "snyk": by_source.get("Snyk", 0),
+            "semgrep": by_source.get("Semgrep", 0),
+            "trivy": by_source.get("Trivy", 0),
+        })
+
+
 def build_payload(manifest, sonar_token="", passes=DEFAULT_PASSES, today=None):
     """Manifest dict -> payload dict. `today` is for tests; it decides waiver expiry."""
     manifest = validate(manifest)
@@ -310,33 +341,7 @@ def build_payload(manifest, sonar_token="", passes=DEFAULT_PASSES, today=None):
         for r in rows:
             r["waiver"] = None
 
-    for s in summaries:
-        everything = [r for r in rows if r["project_id"] == s["project_id"]]
-        # An `ignore` row stays in `findings` but is not counted; a `track` row is counted.
-        mine = [r for r in everything if not (r["waiver"] and r["waiver"]["status"] == "ignore")]
-        sec = [r for r in mine if is_security(r)]
-        by_source = {}
-        for r in mine:
-            for src in r["by"]:
-                by_source[src] = by_source.get(src, 0) + 1
-        s.update({
-            "findings": len(mine),
-            "security": len(sec),
-            "sec_crit_high": sum(1 for r in sec if r["rank"] <= 1),
-            # Unrated security (sev "—", rank 5) is invisible from the crit/high gate.
-            "sec_unrated": sum(1 for r in sec if r["rank"] >= 5),
-            "malware": sum(1 for r in mine if is_malware(r)),
-            "waived": len(everything) - len(mine),
-            "tracked": sum(1 for r in mine if r["waiver"]),
-            # Security HIGH or above that has neither a waiver nor a ticket.
-            "untracked_crit_high": sum(1 for r in sec if r["rank"] <= 1 and not r["waiver"]),
-            # Sightings per scanner: a merged row counts under each, so these do not sum.
-            "by_source": by_source,
-            # Kept for consumers of the original payload shape.
-            "snyk": by_source.get("Snyk", 0),
-            "semgrep": by_source.get("Semgrep", 0),
-            "trivy": by_source.get("Trivy", 0),
-        })
+    _summarize(summaries, rows)
 
     title = manifest["title"] or (f"{summaries[0]['project']} — Quality & Security"
                                   if len(summaries) == 1 else "Quality & Security")
@@ -355,3 +360,39 @@ def build_payload(manifest, sonar_token="", passes=DEFAULT_PASSES, today=None):
         "waivers": waiver_block,
         "findings": rows,
     }
+
+
+def rewaive(payload, ignore_file, today=None):
+    """Re-apply a waiver file to an existing report, without the scanner outputs.
+
+    Every finding stays in a report (an `ignore` row is only left out of the counts), so the
+    rows hold all that a waiver line matches on. The rows, sources and dedup stats are kept
+    as they are; each row's `waiver`, the per-project counts and the `waivers` block are
+    recomputed exactly as `build_payload` would have with this file. `generated_at` and
+    `generator` stay the scan's; `waivers.reapplied_at` and `reapplied_by` record this run.
+    """
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
+        got = payload.get("schema_version") if isinstance(payload, dict) else None
+        raise ManifestError(f"rewaive needs a schema {SCHEMA_VERSION} report (qsd 0.5 or later), "
+                            f"not schema {got!r}: older reports dropped no rows but carry no "
+                            f"waiver fields, so digest or rescan them instead")
+    rows, summaries = payload.get("findings"), payload.get("generated_from")
+    if not isinstance(rows, list) or not isinstance(summaries, list):
+        raise ManifestError("not a qsd report: findings and generated_from must be lists")
+    for n, r in enumerate(rows):
+        if not isinstance(r, dict) or any(k not in r for k in ("project_id", "src", "by", "sev", "rank")):
+            raise ManifestError(f"not a qsd report: finding {n} lacks project_id, src, by, sev "
+                                f"or rank")
+    if not isinstance(ignore_file, str) or not ignore_file:
+        raise ManifestError("rewaive needs a waiver file")
+    today = today or _dt.datetime.now(_dt.timezone.utc).date()
+    waiver_list, waiver_sha = _waivers.load(ignore_file, today)
+    _, block = _waivers.apply(rows, waiver_list, today)
+    block.update({"file": os.path.basename(ignore_file), "sha256": waiver_sha,
+                  # `generator` stays the qsd that scanned and merged the rows.
+                  "reapplied_by": __version__,
+                  "reapplied_at": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+                  .isoformat()})
+    _summarize(summaries, rows)
+    payload["waivers"] = block
+    return payload
