@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **`semgrep_exclude`: keep paths Semgrep cannot read out of its scan, on the record.** Per
+  project, a list of `{"pattern", "reason"}`; each pattern is passed as `--exclude=PATTERN` to
+  `semgrep ci` and `semgrep scan`. Meant for files Semgrep can only partly parse and another tool
+  covers, such as Helm templates (Trivy Chart renders them). A reason is required, and a pattern
+  that would exclude the whole checkout is rejected. The report states the scope every time:
+  `sources.*.excluded` (optional, schema 1.2) lists the entries and the source note names the
+  patterns. A config without it writes the same manifest and report as before.
+
 ## [0.7.0] - 2026-12-09
 
 ### Changed

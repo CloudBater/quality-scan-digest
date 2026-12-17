@@ -1283,6 +1283,78 @@ class ReviewRound3(unittest.TestCase):
             os.environ.clear()
             os.environ.update(real_env)
 
+    # -- semgrep_exclude
+    def test_semgrep_exclude_needs_a_pattern_and_a_reason_and_cannot_exclude_everything(self):
+        from qsd import runner
+        ok = [{"pattern": "deploy/chart/templates", "reason": "Helm templates; Trivy Chart"}]
+        self.assertEqual(runner.semgrep_excludes({"name": "a", "semgrep_exclude": ok}), ok)
+        self.assertEqual(runner.semgrep_excludes({"name": "a"}), [])
+        for bad in ("deploy", ["deploy"], [{"pattern": "deploy"}],
+                    [{"pattern": "deploy", "reason": " "}], [{"pattern": "", "reason": "r"}],
+                    [{"pattern": "a\nb", "reason": "r"}], [{"pattern": "**", "reason": "r"}],
+                    [{"pattern": "*", "reason": "r"}], [{"pattern": "x", "reason": "r", "why": 1}]):
+            with self.assertRaises(runner.ConfigError, msg=repr(bad)):
+                runner.semgrep_excludes({"name": "a", "semgrep_exclude": bad})
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(runner.ConfigError):
+            runner.validate({"projects": [{"name": "a", "path": ".",
+                                           "semgrep_exclude": [{"pattern": "x"}]}]}, d)
+
+    def test_semgrep_exclude_reaches_semgrep_as_one_argument_each_in_both_modes(self):
+        from qsd import runner
+        seen = {}
+        real_run, real_env = runner.run, dict(os.environ)
+        runner.run = lambda cmd, logfile, cwd=None, env=None: (seen.update(cmd=cmd) or 2)
+        cfg = {"name": "a", "semgrep_exclude": [
+            {"pattern": "k8s/templates", "reason": "r"},
+            {"pattern": "--config=evil", "reason": "r"}]}
+        try:
+            d = tempfile.mkdtemp()
+            for mode, token in (("public", None), ("ci", "secret-token")):
+                os.environ.pop("SEMGREP_APP_TOKEN", None)
+                if token:
+                    os.environ["SEMGREP_APP_TOKEN"] = token
+                runner._semgrep(cfg, d, os.path.join(d, "o.json"), os.path.join(d, "l.log"), {}, mode)
+                self.assertEqual(seen["cmd"][-2:], ["--exclude=k8s/templates",
+                                                    "--exclude=--config=evil"], mode)
+                self.assertNotIn("--config=evil", seen["cmd"])
+            runner._semgrep({"name": "a"}, d, os.path.join(d, "o.json"),
+                            os.path.join(d, "l.log"), {}, "ci")
+            self.assertFalse([a for a in seen["cmd"] if a.startswith("--exclude")])
+        finally:
+            runner.run = real_run
+            os.environ.clear()
+            os.environ.update(real_env)
+
+    def test_semgrep_exclude_is_stated_in_the_report_and_only_when_set(self):
+        from qsd import runner
+        f = tmpjson({"results": [], "errors": []})
+        ex = [{"pattern": "k8s/templates", "reason": "Helm templates; Trivy Chart"}]
+        src = build_payload({"projects": [{"name": "a", "semgrep": f,
+                                           "semgrep_exclude": ex}]})["sources"]["a: Semgrep"]
+        self.assertEqual(src["excluded"], ex)
+        self.assertTrue(src["complete"])
+        self.assertIn("1 path pattern(s) excluded by config (k8s/templates)", src["note"])
+        plain = build_payload({"projects": [{"name": "a", "semgrep": f}]})["sources"]["a: Semgrep"]
+        self.assertNotIn("excluded", plain)
+        self.assertEqual(plain["note"], "")
+        # A hand-written manifest with a malformed entry keeps only the well-formed ones.
+        odd = build_payload({"projects": [{"name": "a", "semgrep": f, "semgrep_exclude": [
+            {"pattern": "x", "reason": "r"}, {"reason": "no pattern"}, "y"]}]})
+        self.assertEqual(odd["sources"]["a: Semgrep"]["excluded"], [{"pattern": "x", "reason": "r"}])
+        # Exclusions and a partial parse are reported side by side, neither hiding the other.
+        both = build_payload({"projects": [{"name": "a", "semgrep_exclude": ex, "semgrep": tmpjson(
+            {"results": [], "errors": [{"level": "warn", "path": "x.py"}]})}]})["sources"]["a: Semgrep"]
+        self.assertEqual(both["partial"], 1)
+        self.assertIn("PARTIAL SCAN", both["note"])
+        self.assertIn("excluded by config", both["note"])
+        with tempfile.TemporaryDirectory() as d:
+            m, _ = runner.scan({"projects": [{"name": "a", "path": "."}]}, d,
+                               os.path.join(d, "o"), tools=())
+            self.assertNotIn("semgrep_exclude", m["projects"][0])
+            m2, _ = runner.scan({"projects": [{"name": "a", "path": ".", "semgrep_exclude": ex}]},
+                                d, os.path.join(d, "o2"), tools=())
+            self.assertEqual(m2["projects"][0]["semgrep_exclude"], ex)
+
     def test_the_clamav_container_command_reports_a_freshclam_failure(self):
         from qsd import runner
         seen = {}

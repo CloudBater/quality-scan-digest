@@ -106,6 +106,15 @@ def validate(manifest):
     return manifest
 
 
+def _excludes(entries):
+    """A manifest's `semgrep_exclude`, kept to well-formed entries (manifests can be hand-written)."""
+    if not isinstance(entries, list):
+        return []
+    return [{"pattern": e["pattern"], "reason": _s(e.get("reason"))}
+            for e in entries
+            if isinstance(e, dict) and isinstance(e.get("pattern"), str) and e["pattern"]]
+
+
 def _exists(path):
     return bool(path) and os.path.isfile(path)
 
@@ -140,6 +149,9 @@ def collect_project(cfg, sonar_token=""):
             "partial": int(st.get("partial") or 0),
             "optional": opt,
         }
+        # Paths the config kept out of this source's scan; present only when there are some.
+        if st.get("excluded"):
+            sources[f"{label}: {source}"]["excluded"] = st["excluded"]
 
     def missing(source, default="not scanned"):
         # Nothing was supplied for this source: either it was deliberately not run
@@ -193,7 +205,7 @@ def collect_project(cfg, sonar_token=""):
         # (see parsers/semgrep.py for why). A project can opt in to treating them as one.
         file_source("Semgrep", cfg["semgrep"],
                     lambda p, g=bool(cfg.get("semgrep_partial_is_gap")): p_semgrep.load(
-                        p, label, pid, g))
+                        p, label, pid, g, excluded=_excludes(cfg.get("semgrep_exclude"))))
 
     if "dependabot" in cfg:
         st = file_source("Dependabot", cfg["dependabot"],

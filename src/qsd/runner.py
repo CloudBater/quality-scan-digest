@@ -283,6 +283,40 @@ def _roots(path):
     return out
 
 
+# Patterns that would exclude the whole checkout: a scope cut that large is not an exclusion.
+_EXCLUDE_EVERYTHING = {"*", "**", "/", ".", "./", "**/*", "/**"}
+
+
+def semgrep_excludes(project):
+    """The project's `semgrep_exclude` entries as [{pattern, reason}], validated.
+
+    Each entry narrows what Semgrep scans, so each carries a reason, and the report states
+    every one: an excluded path must never read as a scanned one.
+    """
+    name = project.get("name", "")
+    entries = project.get("semgrep_exclude")
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ConfigError(f"{name}: semgrep_exclude must be a list of {{pattern, reason}}")
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or set(e) - {"pattern", "reason"}:
+            raise ConfigError(f"{name}: semgrep_exclude entry {e!r} must be "
+                              f"{{\"pattern\": ..., \"reason\": ...}}")
+        pattern, reason = e.get("pattern"), e.get("reason")
+        if not isinstance(pattern, str) or not pattern.strip() or "\n" in pattern:
+            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} must be a "
+                              f"non-empty single-line glob")
+        if pattern.strip() in _EXCLUDE_EVERYTHING:
+            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} excludes the whole "
+                              f"checkout; drop Semgrep with --tools instead")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} needs a reason")
+        out.append({"pattern": pattern.strip(), "reason": reason.strip()})
+    return out
+
+
 def validate(config, base):
     projects = config.get("projects")
     if not isinstance(projects, list) or not projects:
@@ -306,6 +340,7 @@ def validate(config, base):
             if key not in _SONAR_ALLOWED:
                 raise ConfigError(f"{name}: sonar_args entry {arg!r} is not an allowed analysis "
                                   f"property (exact allowlist only; no wildcards or executables)")
+        semgrep_excludes(p)
     ignore = config.get("ignore_file")
     if ignore is not None:
         if not isinstance(ignore, str) or not ignore:
@@ -572,6 +607,9 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
             "name": p["name"], "label": p.get("label") or p["name"],
             "repo": p.get("repo", ""), "commit": sha, "commit_dirty": dirty, "notes": {},
             "semgrep_partial_is_gap": bool(config.get("semgrep_partial_is_gap", False))}})
+        # Only when set, so a config without it writes the same manifest as before.
+        if semgrep_excludes(p):
+            projects[-1]["out"]["semgrep_exclude"] = semgrep_excludes(p)
 
     shim = _python_shim() if "snyk" in tools else None
     sonar_box = []
@@ -919,6 +957,8 @@ def _semgrep(cfg, path, out, logfile, notes, mode="auto"):
     else:
         cmd = ["semgrep", "scan", "--config", cfg.get("semgrep_config", "p/default"), "--json",
                f"--json-output={out}", "--metrics=off"]
+    # One argument each (`--exclude=PATTERN`), so a pattern can never become another flag.
+    cmd += [f"--exclude={e['pattern']}" for e in semgrep_excludes(cfg)]
     log(f"Semgrep: {cfg['name']}")
     rc = run(cmd, logfile, cwd=path, env=env)
     if rc not in (0, 1) or not _nonempty(out):

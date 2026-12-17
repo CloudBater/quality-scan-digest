@@ -107,6 +107,7 @@ the config file and may not point outside the project. See
 | `semgrep_mode` | `auto` (default), `ci` (require token, never fall back to public rules), or `public` |
 | `semgrep_partial_is_gap` | default `false`: files Semgrep could only partly parse are a loudly marked **PARTIAL SCAN** (source stays complete, `sources.*.partial` counts the files, terminal + HTML say so). `true` makes them a gap (`incomplete`, strict exits 2). A hard Semgrep error is always incomplete |
 | `semgrep_branch` | Per project: the branch name `semgrep ci` files the run under (`SEMGREP_BRANCH`) |
+| `semgrep_exclude` | Per project: `[{"pattern": "deploy/chart/templates", "reason": "Helm templates, scanned by Trivy Chart"}]`. Each pattern goes to Semgrep as `--exclude=` (gitignore syntax, added to Semgrep's own defaults), in `ci` and `scan` mode alike. A reason is required and a pattern that would exclude the whole checkout is rejected. The report lists every one under `sources.*.excluded` and in the source note, so an excluded path never reads as a scanned one. For files Semgrep cannot parse (templated YAML, syntax its parser lacks) that another tool covers |
 
 Top level: `snyk_severity` (default `high`) and `trivy_severity` (default
 `CRITICAL,HIGH`). These floors are recorded in the report's `settings`, because zero

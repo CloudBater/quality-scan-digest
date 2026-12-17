@@ -10,7 +10,7 @@ SEV = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW",
        "CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW"}
 
 
-def load(path, label, project_id=None, partial_is_gap=False):
+def load(path, label, project_id=None, partial_is_gap=False, excluded=None):
     try:
         doc = read_json(path)
     except (OSError, ValueError) as exc:
@@ -77,9 +77,16 @@ def load(path, label, project_id=None, partial_is_gap=False):
         else:
             notes.append(f"PARTIAL SCAN: {warns} file(s) only partly parsed, so Semgrep did "
                          f"not fully scan them (the rest of the repository was scanned)")
+    # Paths the config kept out of the scan are scope, stated on every run: a source that
+    # skipped them is complete for what it was asked to scan, and says what that was.
+    excluded = list(excluded or [])
+    if excluded:
+        notes.append(f"scope: {len(excluded)} path pattern(s) excluded by config ("
+                     + ", ".join(e["pattern"] for e in excluded) + ")")
+    extra = {"excluded": excluded} if excluded else {}
     return rows, status(note="; ".join(notes),
                         complete=not hard and not (warns and partial_is_gap),
-                        partial=warns)
+                        partial=warns, **extra)
 
 
 def _as_list(v):
