@@ -130,6 +130,11 @@ def load(path, label, project_id=None, partial_is_gap=False, excluded=None):
     if excluded:
         notes.append(f"scope: {len(excluded)} path pattern(s) excluded by config ("
                      + ", ".join(e["pattern"] for e in excluded) + ")")
+        if not isinstance(scanned, list):
+            # Without the scanned list an exclusion that cut everything cannot be told apart
+            # from a clean scan, so say so instead of letting zero findings read as clean.
+            notes.append("scanned-file count unavailable, so a scan the exclusions emptied "
+                         "would look clean")
     extra = {"excluded": excluded} if excluded else {}
     return rows, status(note="; ".join(notes),
                         complete=not hard and not nothing and not (warns and partial_is_gap),

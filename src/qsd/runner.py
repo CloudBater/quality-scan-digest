@@ -543,7 +543,8 @@ def render_helm(proj, root, logfile):
 
     Several charts render side by side. The first keeps the names a single chart always had
     (`chart.yaml`, extra manifests as-is) so its findings keep their locations; each further
-    chart is prefixed with its slug, so two charts never share a file.
+    chart is prefixed with its slug. A name written twice fails the render rather than
+    silently dropping a manifest from the scan.
     """
     charts = helm_charts(proj)
     if not charts:
@@ -558,6 +559,9 @@ def render_helm(proj, root, logfile):
             for v in helm.get("values") or []:
                 cmd += ["-f", _inside(root, v)]
             target = os.path.join(dest, "chart.yaml" if i == 0 else f"chart-{prefix[:-1]}.yaml")
+            if os.path.exists(target):
+                shutil.rmtree(dest, ignore_errors=True)
+                return "failed", f"render name collision: {os.path.basename(target)} already written"
             with open(target, "w") as out:
                 if _subprocess_run(cmd, stdout=out, stderr=err).returncode != 0:
                     shutil.rmtree(dest, ignore_errors=True)
@@ -567,7 +571,11 @@ def render_helm(proj, root, logfile):
                 src = _inside(root, extra)
                 for f in os.listdir(src) if os.path.isdir(src) else []:
                     if f.endswith((".yaml", ".yml")):
-                        shutil.copy(os.path.join(src, f), os.path.join(dest, prefix + f))
+                        to = os.path.join(dest, prefix + f)
+                        if os.path.exists(to):
+                            shutil.rmtree(dest, ignore_errors=True)
+                            return "failed", f"render name collision: {prefix + f} already written"
+                        shutil.copy(os.path.join(src, f), to)
     return "rendered", dest
 
 

@@ -1377,6 +1377,13 @@ class ReviewRound3(unittest.TestCase):
         self.assertTrue(semgrep.load(some, "A")[1]["complete"])
         # Outputs without `paths` (older Semgrep, hand-made) are not judged on it.
         self.assertTrue(semgrep.load(tmpjson({"results": [], "errors": []}), "A")[1]["complete"])
+        # ...but with exclusions set, the report says the count could not be checked.
+        _, st = semgrep.load(tmpjson({"results": [], "errors": []}), "A",
+                             excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertTrue(st["complete"])
+        self.assertIn("scanned-file count unavailable", st["note"])
+        _, st = semgrep.load(some, "A", excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertNotIn("count unavailable", st["note"])
 
     def test_the_html_keeps_the_exclusion_scope_on_every_semgrep_chip(self):
         ex = [{"pattern": "k8s/templates", "reason": "Helm templates"}]
@@ -1433,6 +1440,14 @@ class ReviewRound3(unittest.TestCase):
                                             root, os.path.join(root, "helm.log"))
             self.assertEqual(state, "failed")
             self.assertIn("deploy/b", why)
+            # A first-chart extra manifest named like a later chart's render fails, not overwrites.
+            runner._subprocess_run = render
+            open(os.path.join(root, "deploy/a/manual", "chart-deploy-b.yaml"), "w").close()
+            state, why = runner.render_helm({"helm": [
+                {"chart": "deploy/a", "extra_manifests": "deploy/a/manual"},
+                {"chart": "deploy/b"}]}, root, os.path.join(root, "helm.log"))
+            self.assertEqual(state, "failed")
+            self.assertIn("collision", why)
         finally:
             runner.have, runner._subprocess_run = real
 
