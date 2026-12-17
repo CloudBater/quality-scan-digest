@@ -28,6 +28,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from importlib import resources
 
 from .model import safe_name
+from .parsers import semgrep as p_semgrep
 from .waivers import load as waiver_load
 from .parsers.sonarqube import MEASURE_KEYS, Forbidden, SonarError, api, fetch_all, waived_count
 
@@ -283,6 +284,14 @@ def _roots(path):
     return out
 
 
+def semgrep_excludes(project):
+    """The project's `semgrep_exclude` entries, validated (see parsers.semgrep.check_excludes)."""
+    try:
+        return p_semgrep.check_excludes(project.get("semgrep_exclude"))
+    except ValueError as exc:
+        raise ConfigError(f"{project.get('name', '')}: {exc}") from None
+
+
 def validate(config, base):
     projects = config.get("projects")
     if not isinstance(projects, list) or not projects:
@@ -306,6 +315,8 @@ def validate(config, base):
             if key not in _SONAR_ALLOWED:
                 raise ConfigError(f"{name}: sonar_args entry {arg!r} is not an allowed analysis "
                                   f"property (exact allowlist only; no wildcards or executables)")
+        semgrep_excludes(p)
+        _check_helm(p)
     ignore = config.get("ignore_file")
     if ignore is not None:
         if not isinstance(ignore, str) or not ignore:
@@ -487,6 +498,41 @@ def snyk(args, cwd, out, logfile, severity):
     return {3: "nothing to scan"}.get(rc, f"snyk exited {rc}, see logs")
 
 
+def helm_charts(project):
+    """The project's charts as a list: `helm` is one {chart, values, extra_manifests} or a list."""
+    helm = project.get("helm")
+    if not helm:
+        return []
+    return list(helm) if isinstance(helm, list) else [helm]
+
+
+def _chart_slug(chart):
+    return re.sub(r"[^A-Za-z0-9]+", "-", chart).strip("-") or "chart"
+
+
+def _check_helm(project):
+    name, helm = project.get("name", ""), project.get("helm")
+    if helm is None or helm == {}:
+        return
+    if isinstance(helm, list) and not helm:
+        raise ConfigError(f"{name}: helm list is empty")
+    seen = set()
+    for h in helm if isinstance(helm, list) else [helm]:
+        if not isinstance(h, dict) or not isinstance(h.get("chart"), str) or not h["chart"]:
+            raise ConfigError(f"{name}: each helm entry needs a `chart` path")
+        if set(h) - {"chart", "values", "extra_manifests"}:
+            raise ConfigError(f"{name}: helm entry {h['chart']!r} has unknown keys "
+                              f"{sorted(set(h) - {'chart', 'values', 'extra_manifests'})}")
+        values = h.get("values") or []
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise ConfigError(f"{name}: helm entry {h['chart']!r}: `values` must be a list of paths")
+        if h.get("extra_manifests") is not None and not isinstance(h["extra_manifests"], str):
+            raise ConfigError(f"{name}: helm entry {h['chart']!r}: `extra_manifests` must be a path")
+        if _chart_slug(h["chart"]) in seen:
+            raise ConfigError(f"{name}: helm chart {h['chart']!r} is listed twice")
+        seen.add(_chart_slug(h["chart"]))
+
+
 def render_helm(proj, root, logfile):
     """Return (state, dir_or_reason): nochart | rendered | failed.
 
@@ -494,26 +540,42 @@ def render_helm(proj, root, logfile):
     loudly or, worse, exits 0 having scanned the one plain manifest beside it.
     The render goes to a private temp dir that the caller removes, because a
     chart rendered with real values can contain Secret manifests.
+
+    Several charts render side by side. The first keeps the names a single chart always had
+    (`chart.yaml`, extra manifests as-is) so its findings keep their locations; each further
+    chart is prefixed with its slug. A name written twice fails the render rather than
+    silently dropping a manifest from the scan.
     """
-    helm = proj.get("helm")
-    if not helm:
+    charts = helm_charts(proj)
+    if not charts:
         return "nochart", root
     if not have("helm"):
         return "failed", "helm not on PATH"
     dest = tempfile.mkdtemp(prefix="qsd-render-")
-    cmd = ["helm", "template", "release", _inside(root, helm["chart"])]
-    for v in helm.get("values") or []:
-        cmd += ["-f", _inside(root, v)]
-    with open(os.path.join(dest, "chart.yaml"), "w") as out, open(logfile, "w") as err:
-        if _subprocess_run(cmd, stdout=out, stderr=err).returncode != 0:
-            shutil.rmtree(dest, ignore_errors=True)
-            return "failed", "helm template failed, see logs"
-    extra = helm.get("extra_manifests")
-    if extra:
-        src = _inside(root, extra)
-        for f in os.listdir(src) if os.path.isdir(src) else []:
-            if f.endswith((".yaml", ".yml")):
-                shutil.copy(os.path.join(src, f), dest)
+    with open(logfile, "w") as err:
+        for i, helm in enumerate(charts):
+            prefix = "" if i == 0 else _chart_slug(helm["chart"]) + "-"
+            cmd = ["helm", "template", "release", _inside(root, helm["chart"])]
+            for v in helm.get("values") or []:
+                cmd += ["-f", _inside(root, v)]
+            target = os.path.join(dest, "chart.yaml" if i == 0 else f"chart-{prefix[:-1]}.yaml")
+            if os.path.exists(target):
+                shutil.rmtree(dest, ignore_errors=True)
+                return "failed", f"render name collision: {os.path.basename(target)} already written"
+            with open(target, "w") as out:
+                if _subprocess_run(cmd, stdout=out, stderr=err).returncode != 0:
+                    shutil.rmtree(dest, ignore_errors=True)
+                    return "failed", f"helm template failed for {helm['chart']}, see logs"
+            extra = helm.get("extra_manifests")
+            if extra:
+                src = _inside(root, extra)
+                for f in os.listdir(src) if os.path.isdir(src) else []:
+                    if f.endswith((".yaml", ".yml")):
+                        to = os.path.join(dest, prefix + f)
+                        if os.path.exists(to):
+                            shutil.rmtree(dest, ignore_errors=True)
+                            return "failed", f"render name collision: {prefix + f} already written"
+                        shutil.copy(os.path.join(src, f), to)
     return "rendered", dest
 
 
@@ -572,6 +634,9 @@ def scan(config, base, out_dir, version="", tools=TOOLS, jobs=1):
             "name": p["name"], "label": p.get("label") or p["name"],
             "repo": p.get("repo", ""), "commit": sha, "commit_dirty": dirty, "notes": {},
             "semgrep_partial_is_gap": bool(config.get("semgrep_partial_is_gap", False))}})
+        # Only when set, so a config without it writes the same manifest as before.
+        if semgrep_excludes(p):
+            projects[-1]["out"]["semgrep_exclude"] = semgrep_excludes(p)
 
     shim = _python_shim() if "snyk" in tools else None
     sonar_box = []
@@ -771,8 +836,8 @@ def _project_jobs(pr, raw, logs, tools, settings):
     if "trivy" in tools:
         def job_trivy(out, notes, settings):
             out["trivy"] = {"Config": f"{stem}-trivy-config.json"}
-            helm = cfg.get("helm")
-            if helm:
+            charts = helm_charts(cfg)
+            if charts:
                 out["trivy"]["Chart"] = f"{stem}-trivy-chart.json"
             if not have("trivy"):
                 for t in out["trivy"]:
@@ -783,12 +848,15 @@ def _project_jobs(pr, raw, logs, tools, settings):
                         "--format", "json", "--output"]
                 _trivy(base + [out["trivy"]["Config"], path], out["trivy"]["Config"],
                        lg("trivy-config"), notes, "Trivy Config")
-                if helm:
+                if len(charts) == 1:
+                    helm = charts[0]
                     cmd = base + [out["trivy"]["Chart"]]
                     for v in helm.get("values") or []:
                         cmd += ["--helm-values", _inside(path, v)]
                     _trivy(cmd + [_inside(path, helm["chart"])], out["trivy"]["Chart"],
                            lg("trivy-chart"), notes, "Trivy Chart")
+                elif charts:
+                    _trivy_charts(base, path, charts, out["trivy"]["Chart"], lg, notes)
         jobs.append(("trivy", job_trivy))
 
     if "semgrep" in tools:
@@ -890,6 +958,36 @@ def _trivy(args, out, logfile, notes, source):
         _rm(out)
 
 
+def _trivy_charts(base, path, charts, out, lg, notes):
+    """Scan each chart on its own and merge them into the one `Trivy Chart` output.
+
+    Trivy reports chart-relative targets (`templates/x.yaml`), so two charts can name the same
+    file. The first chart keeps its targets, as a single chart always had them; each further
+    chart's targets are prefixed with its chart path. Any chart failing is a gap for the whole
+    source: a merged output missing one chart must not read as complete.
+    """
+    results = []
+    for i, helm in enumerate(charts):
+        part = f"{out[:-len('.json')]}-{i}.json"
+        cmd = base + [part]
+        for v in helm.get("values") or []:
+            cmd += ["--helm-values", _inside(path, v)]
+        tag = "trivy-chart" if i == 0 else f"trivy-chart-{i}"
+        _trivy(cmd + [_inside(path, helm["chart"])], part, lg(tag), notes, "Trivy Chart")
+        if "Trivy Chart" in notes:
+            notes["Trivy Chart"] += f" ({helm['chart']})"
+            _rm(out)
+            return
+        with open(part) as fh:
+            doc = json.load(fh)
+        for r in doc.get("Results") or []:
+            if i and r.get("Target"):
+                r["Target"] = f"{helm['chart'].rstrip('/')}/{r['Target']}"
+            results.append(r)
+    with open(out, "w") as fh:
+        json.dump({"SchemaVersion": 2, "Results": results}, fh)
+
+
 def _semgrep_label(mode):
     has_token = bool(os.environ.get("SEMGREP_APP_TOKEN"))
     if mode == "public" or (mode == "auto" and not has_token):
@@ -919,6 +1017,8 @@ def _semgrep(cfg, path, out, logfile, notes, mode="auto"):
     else:
         cmd = ["semgrep", "scan", "--config", cfg.get("semgrep_config", "p/default"), "--json",
                f"--json-output={out}", "--metrics=off"]
+    # One argument each (`--exclude=PATTERN`), so a pattern can never become another flag.
+    cmd += [f"--exclude={e['pattern']}" for e in semgrep_excludes(cfg)]
     log(f"Semgrep: {cfg['name']}")
     rc = run(cmd, logfile, cwd=path, env=env)
     if rc not in (0, 1) or not _nonempty(out):
@@ -959,7 +1059,7 @@ def _register_skipped(out, notes, tools, cfg, stem):
             mark(f"Snyk {p}")
     if "trivy" not in tools:
         out["trivy"] = {"Config": f"{stem}-trivy-config.json"}
-        if cfg.get("helm"):
+        if helm_charts(cfg):
             out["trivy"]["Chart"] = f"{stem}-trivy-chart.json"
         for t in out["trivy"]:
             mark(f"Trivy {t}")

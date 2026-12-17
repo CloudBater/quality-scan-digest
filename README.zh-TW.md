@@ -73,7 +73,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 | `sonar_project_key` | 預設為 `name` |
 | `snyk_open_source_args` | 預設為 `--all-projects --fail-fast` |
 | `image` | 給 Snyk Container 掃的映像檔。請固定成實際出貨版本的 **digest**，不要用會變動的 tag |
-| `helm.chart`、`helm.values`、`helm.extra_manifests` | 掃 IaC 前先 render 到暫存目錄（用完即刪）；Snyk 無法直接讀 Helm 範本 |
+| `helm.chart`、`helm.values`、`helm.extra_manifests`（`helm` 也可以是多個 chart 的 **list**：每個都會渲染並掃描，合併成同一個 `Snyk IaC` 與 `Trivy Chart` 來源，任何一個失敗整個來源就是 gap；第一個 chart 的位置不變，之後每個 chart 的 Trivy target 會加上 chart 路徑前綴，避免 `templates/…` 撞名） | 掃 IaC 前先 render 到暫存目錄（用完即刪）；Snyk 無法直接讀 Helm 範本 |
 | `semgrep_config` | 沒設定 `SEMGREP_APP_TOKEN` 時使用的規則集（預設 `p/default`） |
 | `osv_offline` | `true` 時 OSV-Scanner 下載離線資料庫比對，不查詢 osv.dev（需原生 CLI） |
 | `gitleaks_mode` | `git`（掃完整歷史；在 repository 內的預設值）或 `dir`（只掃檔案） |
@@ -84,6 +84,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 | `semgrep_mode` | `auto`（預設）、`ci`（必須有 token，絕不退回公開規則）、或 `public` |
 | `semgrep_partial_is_gap` | 預設 `false`：Semgrep 只能部分解析的檔案算醒目標示的**部分掃描（PARTIAL SCAN）**：來源仍算完整，`sources.*.partial` 記錄檔案數，終端機與 HTML 都會明講。`true` 則算缺口（`incomplete`，strict 結束代碼 2）。Semgrep 的嚴重錯誤一律算不完整 |
 | `semgrep_branch` | 每個專案：`semgrep ci` 把這次掃描歸到哪個分支名稱（`SEMGREP_BRANCH`） |
+| `semgrep_exclude` | 每個專案：`[{"pattern": "deploy/chart/templates", "reason": "Helm 模板，由 Trivy Chart 掃描"}]`。每個 pattern 以 `--exclude=` 傳給 Semgrep（gitignore 語法，加在 Semgrep 自己的預設排除之上），`ci` 與 `scan` 模式都適用。必須寫 reason。pattern 必須含有 `/`（以 checkout 根目錄為基準，而不是任何深度都比對）、必須指名實際路徑、不能是 `!` 否定；Semgrep 若一個檔案都沒掃到，會被標為 incomplete。報告會在 `sources.*.excluded` 與該來源的 note 列出每一條，排除的路徑不會被當成已掃描。適用於 Semgrep 無法解析、但有其他工具涵蓋的檔案（模板化的 YAML、parser 不支援的語法） |
 
 最上層可設定 `snyk_severity`（預設 `high`）和 `trivy_severity`（預設 `CRITICAL,HIGH`）。這些門檻會記錄在報告的 `settings` 裡，因為「門檻以上沒有發現」和「完全沒有發現」是兩回事。
 

@@ -96,7 +96,7 @@ the config file and may not point outside the project. See
 | `sonar_project_key` | Defaults to `name` |
 | `snyk_open_source_args` | Defaults to `--all-projects --fail-fast` |
 | `image` | Image for Snyk Container. Pin a **digest** of what you shipped, not a moving tag |
-| `helm.chart`, `helm.values`, `helm.extra_manifests` | Rendered into a temp dir (removed afterwards) before IaC scanning; Snyk cannot parse raw templates |
+| `helm.chart`, `helm.values`, `helm.extra_manifests` | Rendered into a temp dir (removed afterwards) before IaC scanning; Snyk cannot parse raw templates. `helm` may also be a **list** of such entries for a repository with several charts: each is rendered and scanned, and they merge into the one `Snyk IaC` and `Trivy Chart` sources (any chart failing makes the source a gap). The first chart keeps the locations a single chart has; each further chart's Trivy targets are prefixed with its chart path, so two charts' `templates/…` never share a location |
 | `semgrep_config` | Ruleset used when `SEMGREP_APP_TOKEN` is not set (default `p/default`) |
 | `osv_offline` | `true`: OSV-Scanner downloads offline databases instead of querying osv.dev (native CLI only) |
 | `gitleaks_mode` | `git` (full history; default inside a repository) or `dir` (files only) |
@@ -107,6 +107,7 @@ the config file and may not point outside the project. See
 | `semgrep_mode` | `auto` (default), `ci` (require token, never fall back to public rules), or `public` |
 | `semgrep_partial_is_gap` | default `false`: files Semgrep could only partly parse are a loudly marked **PARTIAL SCAN** (source stays complete, `sources.*.partial` counts the files, terminal + HTML say so). `true` makes them a gap (`incomplete`, strict exits 2). A hard Semgrep error is always incomplete |
 | `semgrep_branch` | Per project: the branch name `semgrep ci` files the run under (`SEMGREP_BRANCH`) |
+| `semgrep_exclude` | Per project: `[{"pattern": "deploy/chart/templates", "reason": "Helm templates, scanned by Trivy Chart"}]`. Each pattern goes to Semgrep as `--exclude=` (gitignore syntax, added to Semgrep's own defaults), in `ci` and `scan` mode alike. A reason is required. A pattern must contain a `/` (so it is anchored to the checkout root, not matched at any depth), must name something literal, and cannot be a `!` negation; a Semgrep run that scans no files at all is reported as incomplete. The report lists every one under `sources.*.excluded` and in the source note, so an excluded path never reads as a scanned one. For files Semgrep cannot parse (templated YAML, syntax its parser lacks) that another tool covers |
 
 Top level: `snyk_severity` (default `high`) and `trivy_severity` (default
 `CRITICAL,HIGH`). These floors are recorded in the report's `settings`, because zero

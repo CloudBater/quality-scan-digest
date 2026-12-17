@@ -211,8 +211,10 @@ def render(payload):
         if not v.get("complete", True):
             return f'<span class="chip part">◐ {html.escape(name)} — {html.escape(v["note"])}</span>'
         if v.get("partial"):
+            scope = "".join(f'; {html.escape(n)}' for n in v["note"].split("; ")
+                            if n.startswith("scope:"))
             return (f'<span class="chip part">◐ {html.escape(name)} — PARTIAL SCAN: '
-                    f'{v["partial"]} file(s) only partly scanned</span>')
+                    f'{v["partial"]} file(s) only partly scanned{scope}</span>')
         # A complete source can still carry a note — show it.
         bits = []
         if v.get("suppressed"):

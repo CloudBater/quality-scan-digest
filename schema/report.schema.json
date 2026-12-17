@@ -82,6 +82,25 @@
             "type": "integer",
             "minimum": 0,
             "description": "Files or items the tool could only partly scan. The source can still be complete; a value above 0 means this is a PARTIAL SCAN of those files, not a full one (e.g. Semgrep files it could only partly parse)."
+          },
+          "excluded": {
+            "type": "array",
+            "description": "Path patterns the scan configuration kept out of this source (Semgrep's semgrep_exclude), each with its reason. Present only when there are some; `complete` is about what was left in scope.",
+            "items": {
+              "type": "object",
+              "required": [
+                "pattern",
+                "reason"
+              ],
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

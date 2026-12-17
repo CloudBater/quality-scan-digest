@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-17
+
+### Added
+- **`semgrep_exclude`: keep paths Semgrep cannot read out of its scan, on the record.** Per
+  project, a list of `{"pattern", "reason"}`; each pattern is passed as `--exclude=PATTERN` to
+  `semgrep ci` and `semgrep scan`. Meant for files Semgrep can only partly parse and another tool
+  covers, such as Helm templates (Trivy Chart renders them). A reason is required; a pattern must
+  contain a `/` (anchored at the checkout root), name something literal, and not be a `!` negation.
+  Hand-written manifests are held to the same rules. The report states the scope every time:
+  `sources.*.excluded` (optional, schema 1.2) lists the entries and the source note names the
+  patterns, on the HTML chip too.
+- A Semgrep run whose output says it scanned no files is a gap (`incomplete`), whatever cut them.
+  When exclusions are set and the output has no scanned-file list, the note says the count could
+  not be checked, so a scan the exclusions emptied cannot pass as a clean one unremarked.
+- **`helm` takes a list of charts** for a repository that ships several. Each is rendered for Snyk
+  IaC and scanned by Trivy; they merge into the existing `Snyk IaC` and `Trivy Chart` sources, so
+  the source list does not change, and any chart failing makes the source a gap. The first chart
+  keeps the file names and Trivy targets a single chart has (findings and waivers keep matching);
+  each further chart is prefixed with its slug (render) or chart path (Trivy targets). `helm`
+  entries are now validated (`chart` required, known keys only, no chart listed twice), and a
+  rendered file name written twice fails the render instead of silently replacing a manifest.
+
+A config without `semgrep_exclude` writes the same manifest and report as before.
+
 ## [0.7.0] - 2026-12-09
 
 ### Changed

@@ -1283,6 +1283,241 @@ class ReviewRound3(unittest.TestCase):
             os.environ.clear()
             os.environ.update(real_env)
 
+    # -- semgrep_exclude
+    def test_semgrep_exclude_needs_a_pattern_and_a_reason_and_cannot_exclude_everything(self):
+        from qsd import runner
+        ok = [{"pattern": "deploy/chart/templates", "reason": "Helm templates; Trivy Chart"}]
+        self.assertEqual(runner.semgrep_excludes({"name": "a", "semgrep_exclude": ok}), ok)
+        self.assertEqual(runner.semgrep_excludes({"name": "a"}), [])
+        for bad in ("deploy", ["deploy"], [{"pattern": "a/b"}],
+                    [{"pattern": "a/b", "reason": " "}], [{"pattern": "", "reason": "r"}],
+                    [{"pattern": "a/\nb", "reason": "r"}],
+                    [{"pattern": "a/b", "reason": "r", "why": 1}]):
+            with self.assertRaises(runner.ConfigError, msg=repr(bad)):
+                runner.semgrep_excludes({"name": "a", "semgrep_exclude": bad})
+        # Bare names match at any depth, negations invert, and wildcard-only patterns name no
+        # path: all rejected. Patterns that name a path pass, stripped.
+        for pattern in ("templates", "index.ts", "!k8s/templates", "**/", "/*", "**/**", "*.*",
+                        "?*", "[a-z]*", "./", "/.", "*/*"):
+            with self.assertRaises(runner.ConfigError, msg=pattern):
+                runner.semgrep_excludes({"name": "a", "semgrep_exclude": [
+                    {"pattern": pattern, "reason": "r"}]})
+        for pattern, kept in ((" k8s/templates ", "k8s/templates"), ("./index.ts", "./index.ts"),
+                              ("**/*.min.js", "**/*.min.js"), ("/vendor", "/vendor")):
+            self.assertEqual(runner.semgrep_excludes({"name": "a", "semgrep_exclude": [
+                {"pattern": pattern, "reason": " r "}]}), [{"pattern": kept, "reason": "r"}])
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(runner.ConfigError):
+            runner.validate({"projects": [{"name": "a", "path": ".",
+                                           "semgrep_exclude": [{"pattern": "x"}]}]}, d)
+
+    def test_semgrep_exclude_reaches_semgrep_as_one_argument_each_in_both_modes(self):
+        from qsd import runner
+        seen = {}
+        real_run, real_env = runner.run, dict(os.environ)
+        runner.run = lambda cmd, logfile, cwd=None, env=None: (seen.update(cmd=cmd) or 2)
+        cfg = {"name": "a", "semgrep_exclude": [
+            {"pattern": "k8s/templates", "reason": "r"},
+            {"pattern": "--config=/evil", "reason": "r"}]}
+        try:
+            d = tempfile.mkdtemp()
+            for mode, token in (("public", None), ("ci", "secret-token")):
+                os.environ.pop("SEMGREP_APP_TOKEN", None)
+                if token:
+                    os.environ["SEMGREP_APP_TOKEN"] = token
+                runner._semgrep(cfg, d, os.path.join(d, "o.json"), os.path.join(d, "l.log"), {}, mode)
+                self.assertEqual(seen["cmd"][-2:], ["--exclude=k8s/templates",
+                                                    "--exclude=--config=/evil"], mode)
+                self.assertNotIn("--config=/evil", seen["cmd"])
+            runner._semgrep({"name": "a"}, d, os.path.join(d, "o.json"),
+                            os.path.join(d, "l.log"), {}, "ci")
+            self.assertFalse([a for a in seen["cmd"] if a.startswith("--exclude")])
+        finally:
+            runner.run = real_run
+            os.environ.clear()
+            os.environ.update(real_env)
+
+    def test_semgrep_exclude_is_stated_in_the_report_and_only_when_set(self):
+        from qsd import runner
+        f = tmpjson({"results": [], "errors": []})
+        ex = [{"pattern": "k8s/templates", "reason": "Helm templates; Trivy Chart"}]
+        src = build_payload({"projects": [{"name": "a", "semgrep": f,
+                                           "semgrep_exclude": ex}]})["sources"]["a: Semgrep"]
+        self.assertEqual(src["excluded"], ex)
+        self.assertTrue(src["complete"])
+        self.assertIn("1 path pattern(s) excluded by config (k8s/templates)", src["note"])
+        plain = build_payload({"projects": [{"name": "a", "semgrep": f}]})["sources"]["a: Semgrep"]
+        self.assertNotIn("excluded", plain)
+        self.assertEqual(plain["note"], "")
+        # A hand-written manifest is held to the same rules: a malformed entry fails the
+        # digest rather than silently losing the scope statement.
+        for bad in (["k8s/templates"], [{"pattern": "templates", "reason": "r"}],
+                    [{"pattern": "x/y"}], "k8s/templates"):
+            with self.assertRaises(ManifestError, msg=repr(bad)):
+                build_payload({"projects": [{"name": "a", "semgrep": f, "semgrep_exclude": bad}]})
+        # Exclusions and a partial parse are reported side by side, neither hiding the other.
+        both = build_payload({"projects": [{"name": "a", "semgrep_exclude": ex, "semgrep": tmpjson(
+            {"results": [], "errors": [{"level": "warn", "path": "x.py"}]})}]})["sources"]["a: Semgrep"]
+        self.assertEqual(both["partial"], 1)
+        self.assertIn("PARTIAL SCAN", both["note"])
+        self.assertIn("excluded by config", both["note"])
+        with tempfile.TemporaryDirectory() as d:
+            m, _ = runner.scan({"projects": [{"name": "a", "path": "."}]}, d,
+                               os.path.join(d, "o"), tools=())
+            self.assertNotIn("semgrep_exclude", m["projects"][0])
+            m2, _ = runner.scan({"projects": [{"name": "a", "path": ".", "semgrep_exclude": ex}]},
+                                d, os.path.join(d, "o2"), tools=())
+            self.assertEqual(m2["projects"][0]["semgrep_exclude"], ex)
+
+    def test_a_semgrep_run_that_scanned_no_files_is_a_gap(self):
+        none = tmpjson({"results": [], "errors": [], "paths": {"scanned": []}})
+        _, st = semgrep.load(none, "A", excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertFalse(st["complete"])
+        self.assertIn("scanned 0 files", st["note"])
+        some = tmpjson({"results": [], "errors": [], "paths": {"scanned": ["x.py"]}})
+        self.assertTrue(semgrep.load(some, "A")[1]["complete"])
+        # Outputs without `paths` (older Semgrep, hand-made) are not judged on it.
+        self.assertTrue(semgrep.load(tmpjson({"results": [], "errors": []}), "A")[1]["complete"])
+        # ...but with exclusions set, the report says the count could not be checked.
+        _, st = semgrep.load(tmpjson({"results": [], "errors": []}), "A",
+                             excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertTrue(st["complete"])
+        self.assertIn("scanned-file count unavailable", st["note"])
+        _, st = semgrep.load(some, "A", excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertNotIn("count unavailable", st["note"])
+
+    def test_the_html_keeps_the_exclusion_scope_on_every_semgrep_chip(self):
+        ex = [{"pattern": "k8s/templates", "reason": "Helm templates"}]
+        for errors in ([], [{"level": "warn", "path": "x.py"}]):
+            page = render(build_payload({"projects": [{"name": "a", "semgrep_exclude": ex,
+                "semgrep": tmpjson({"results": [], "errors": errors})}]}))
+            self.assertIn("excluded by config (k8s/templates)", page, msg=repr(errors))
+
+    # -- several helm charts
+    def test_helm_takes_one_chart_or_a_list_and_rejects_malformed_entries(self):
+        from qsd import runner
+        one = {"chart": "deploy/a", "values": ["deploy/a/v.yaml"]}
+        self.assertEqual(runner.helm_charts({"helm": one}), [one])
+        self.assertEqual(runner.helm_charts({"helm": [one, {"chart": "deploy/b"}]})[1]["chart"],
+                         "deploy/b")
+        self.assertEqual(runner.helm_charts({}), [])
+        runner._check_helm({"name": "a", "helm": [one, {"chart": "deploy/b"}]})
+        for bad in ([], [{"values": []}], [one, one], [{"chart": "x", "value": []}],
+                    {"chart": "x", "values": "v.yaml"}, {"chart": "x", "extra_manifests": 1}, "x"):
+            with self.assertRaises(runner.ConfigError, msg=repr(bad)):
+                runner._check_helm({"name": "a", "helm": bad})
+        # Checked before any scanner runs, as part of the config.
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(runner.ConfigError):
+            runner.validate({"projects": [{"name": "a", "path": ".", "helm": [one, one]}]}, d)
+
+    def test_several_charts_render_side_by_side_and_the_first_keeps_its_names(self):
+        from qsd import runner
+        root = tempfile.mkdtemp()
+        for d in ("deploy/a", "deploy/b", "deploy/a/manual", "deploy/b/manual"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for d in ("deploy/a/manual", "deploy/b/manual"):
+            open(os.path.join(root, d, "extra.yaml"), "w").close()
+        seen = []
+        real = (runner.have, runner._subprocess_run)
+        runner.have = lambda t: True
+        def render(cmd, **kw):
+            seen.append(cmd)
+            kw["stdout"].write(cmd[3])
+            return subprocess.CompletedProcess(cmd, 0)
+        runner._subprocess_run = render
+        try:
+            state, where = runner.render_helm({"helm": [
+                {"chart": "deploy/a", "extra_manifests": "deploy/a/manual"},
+                {"chart": "deploy/b", "extra_manifests": "deploy/b/manual"}]}, root,
+                os.path.join(root, "helm.log"))
+            self.assertEqual(state, "rendered")
+            self.assertEqual(sorted(os.listdir(where)), ["chart-deploy-b.yaml", "chart.yaml",
+                                                         "deploy-b-extra.yaml", "extra.yaml"])
+            self.assertTrue(open(os.path.join(where, "chart-deploy-b.yaml")).read().endswith("deploy/b"))
+            # One failing chart fails the render: a half-rendered IaC scan must not pass.
+            runner._subprocess_run = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 1 if cmd[3].endswith("deploy/b") else 0)
+            state, why = runner.render_helm({"helm": [{"chart": "deploy/a"}, {"chart": "deploy/b"}]},
+                                            root, os.path.join(root, "helm.log"))
+            self.assertEqual(state, "failed")
+            self.assertIn("deploy/b", why)
+            # A first-chart extra manifest named like a later chart's render fails, not overwrites.
+            runner._subprocess_run = render
+            open(os.path.join(root, "deploy/a/manual", "chart-deploy-b.yaml"), "w").close()
+            state, why = runner.render_helm({"helm": [
+                {"chart": "deploy/a", "extra_manifests": "deploy/a/manual"},
+                {"chart": "deploy/b"}]}, root, os.path.join(root, "helm.log"))
+            self.assertEqual(state, "failed")
+            self.assertIn("collision", why)
+        finally:
+            runner.have, runner._subprocess_run = real
+
+    def test_the_trivy_job_scans_every_chart_of_a_list_not_only_the_first(self):
+        from qsd import runner
+        root = os.path.realpath(tempfile.mkdtemp())
+        for d in ("deploy/a", "deploy/b", "raw", "logs"):
+            os.makedirs(os.path.join(root, d))
+        scanned = []
+
+        def fake(args, logfile, cwd=None, env=None):
+            scanned.append(args[-1])
+            with open(args[args.index("--output") + 1], "w") as fh:
+                json.dump({"SchemaVersion": 2, "Results": []}, fh)
+            return 0
+        real = (runner.run, runner.have)
+        runner.run, runner.have = fake, (lambda t: True)
+        try:
+            pr = {"name": "p", "path": root,
+                  "cfg": {"helm": [{"chart": "deploy/a"}, {"chart": "deploy/b"}]}}
+            settings = {"trivy_severity": "HIGH,CRITICAL"}
+            (tool, job), = runner._project_jobs(pr, os.path.join(root, "raw"),
+                                                 os.path.join(root, "logs"), ("trivy",), settings)
+            out, notes = {}, {}
+            job(out, notes, settings)
+        finally:
+            runner.run, runner.have = real
+        self.assertEqual(tool, "trivy")
+        charts = [os.path.relpath(os.path.realpath(c), root) for c in scanned]
+        self.assertEqual(sorted(c for c in charts if c != "."), ["deploy/a", "deploy/b"])
+        self.assertEqual(notes, {})
+        self.assertTrue(os.path.exists(out["trivy"]["Chart"]))
+
+    def test_several_charts_merge_into_one_trivy_chart_source_without_colliding(self):
+        from qsd import runner
+        root = tempfile.mkdtemp()
+        for d in ("deploy/a", "deploy/b"):
+            os.makedirs(os.path.join(root, d))
+        fail = set()
+
+        def fake(args, logfile, cwd=None, env=None):
+            out, chart = args[args.index("--output") + 1], args[-1]
+            if chart.endswith(tuple(fail)):
+                return 1
+            with open(out, "w") as fh:
+                json.dump({"SchemaVersion": 2, "Results": [{"Target": "templates/web.yaml",
+                    "Misconfigurations": [{"ID": "KSV-1", "Severity": "HIGH", "Status": "FAIL"}]}]}, fh)
+            return 0
+        real = runner.run
+        runner.run = fake
+        out = os.path.join(root, "p-trivy-chart.json")
+        base = ["config", "--format", "json", "--output"]
+        lg = lambda t: os.path.join(root, t + ".log")
+        charts = [{"chart": "deploy/a"}, {"chart": "deploy/b/"}]
+        try:
+            notes = {}
+            runner._trivy_charts(base, root, charts, out, lg, notes)
+            self.assertEqual(notes, {})
+            targets = [r["Target"] for r in json.load(open(out))["Results"]]
+            self.assertEqual(targets, ["templates/web.yaml", "deploy/b/templates/web.yaml"])
+            rows, st = trivy.load(out, "A")
+            self.assertEqual(len(rows), 2)
+            fail.add("deploy/b")
+            notes = {}
+            runner._trivy_charts(base, root, charts, out, lg, notes)
+            self.assertIn("deploy/b", notes["Trivy Chart"])
+            self.assertFalse(os.path.exists(out))
+        finally:
+            runner.run = real
+
     def test_the_clamav_container_command_reports_a_freshclam_failure(self):
         from qsd import runner
         seen = {}

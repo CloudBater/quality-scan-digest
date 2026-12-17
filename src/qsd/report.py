@@ -95,6 +95,13 @@ def validate(manifest):
             p["commit_dirty"] = dirty.strip().lower() == "true"
         else:
             p["commit_dirty"] = None
+    # Checked like a scan config: a malformed entry must fail, not drop the scope statement.
+    for p in projects:
+        if "semgrep_exclude" in p:
+            try:
+                p["semgrep_exclude"] = p_semgrep.check_excludes(p["semgrep_exclude"])
+            except ValueError as exc:
+                raise ManifestError(f"{p.get('name')}: {exc}") from None
     # `semgrep_partial_is_gap` is per project; settings (which the HTML subtitle prints)
     # supplies the default, so the page can never say `true` while the scan treats it as false.
     top = (manifest.get("settings") or {}).get("semgrep_partial_is_gap")
@@ -140,6 +147,9 @@ def collect_project(cfg, sonar_token=""):
             "partial": int(st.get("partial") or 0),
             "optional": opt,
         }
+        # Paths the config kept out of this source's scan; present only when there are some.
+        if st.get("excluded"):
+            sources[f"{label}: {source}"]["excluded"] = st["excluded"]
 
     def missing(source, default="not scanned"):
         # Nothing was supplied for this source: either it was deliberately not run
@@ -193,7 +203,7 @@ def collect_project(cfg, sonar_token=""):
         # (see parsers/semgrep.py for why). A project can opt in to treating them as one.
         file_source("Semgrep", cfg["semgrep"],
                     lambda p, g=bool(cfg.get("semgrep_partial_is_gap")): p_semgrep.load(
-                        p, label, pid, g))
+                        p, label, pid, g, excluded=cfg.get("semgrep_exclude")))
 
     if "dependabot" in cfg:
         st = file_source("Dependabot", cfg["dependabot"],
