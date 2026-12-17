@@ -95,6 +95,13 @@ def validate(manifest):
             p["commit_dirty"] = dirty.strip().lower() == "true"
         else:
             p["commit_dirty"] = None
+    # Checked like a scan config: a malformed entry must fail, not drop the scope statement.
+    for p in projects:
+        if "semgrep_exclude" in p:
+            try:
+                p["semgrep_exclude"] = p_semgrep.check_excludes(p["semgrep_exclude"])
+            except ValueError as exc:
+                raise ManifestError(f"{p.get('name')}: {exc}") from None
     # `semgrep_partial_is_gap` is per project; settings (which the HTML subtitle prints)
     # supplies the default, so the page can never say `true` while the scan treats it as false.
     top = (manifest.get("settings") or {}).get("semgrep_partial_is_gap")
@@ -104,15 +111,6 @@ def validate(manifest):
     manifest["title"] = _s(manifest.get("title"))
     manifest["version"] = _s(manifest.get("version"))
     return manifest
-
-
-def _excludes(entries):
-    """A manifest's `semgrep_exclude`, kept to well-formed entries (manifests can be hand-written)."""
-    if not isinstance(entries, list):
-        return []
-    return [{"pattern": e["pattern"], "reason": _s(e.get("reason"))}
-            for e in entries
-            if isinstance(e, dict) and isinstance(e.get("pattern"), str) and e["pattern"]]
 
 
 def _exists(path):
@@ -205,7 +203,7 @@ def collect_project(cfg, sonar_token=""):
         # (see parsers/semgrep.py for why). A project can opt in to treating them as one.
         file_source("Semgrep", cfg["semgrep"],
                     lambda p, g=bool(cfg.get("semgrep_partial_is_gap")): p_semgrep.load(
-                        p, label, pid, g, excluded=_excludes(cfg.get("semgrep_exclude"))))
+                        p, label, pid, g, excluded=cfg.get("semgrep_exclude")))
 
     if "dependabot" in cfg:
         st = file_source("Dependabot", cfg["dependabot"],

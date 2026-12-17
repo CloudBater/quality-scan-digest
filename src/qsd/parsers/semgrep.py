@@ -1,5 +1,7 @@
 """Semgrep: Code (SAST) and Supply Chain results from `semgrep ... --json`."""
 
+import re
+
 from ..model import finding
 from . import failed, read_json, status, unreadable
 
@@ -8,6 +10,45 @@ from . import failed, read_json, status, unreadable
 # itself would block on.
 SEV = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW",
        "CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW"}
+
+
+_LITERAL = re.compile(r"[^*?/.\[\]]")
+
+
+def check_excludes(entries):
+    """`semgrep_exclude` as [{pattern, reason}]; raises ValueError naming what is wrong.
+
+    Each entry narrows what Semgrep scans, so each needs a reason, and the pattern must name a
+    path: it contains a `/` (gitignore then anchors it to the checkout root instead of matching
+    at any depth), it names something literal, and it is not a `!` negation. A pattern can still
+    cut far, so a run that scans no files at all is a gap (see `load`).
+    """
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ValueError("semgrep_exclude must be a list of {pattern, reason}")
+    out = []
+    for e in entries:
+        if not isinstance(e, dict) or set(e) - {"pattern", "reason"}:
+            raise ValueError(f"semgrep_exclude entry {e!r} must be "
+                             f"{{\"pattern\": ..., \"reason\": ...}}")
+        pattern, reason = e.get("pattern"), e.get("reason")
+        if not isinstance(pattern, str) or not pattern.strip() or "\n" in pattern:
+            raise ValueError(f"semgrep_exclude pattern {pattern!r} must be a non-empty "
+                             f"single-line path")
+        pattern = pattern.strip()
+        if pattern.startswith("!"):
+            raise ValueError(f"semgrep_exclude pattern {pattern!r}: negations are not allowed")
+        if "/" not in pattern:
+            raise ValueError(f"semgrep_exclude pattern {pattern!r} must contain a `/`; a bare "
+                             f"name matches at any depth (write `./{pattern}` for the root one)")
+        if not _LITERAL.search(pattern):
+            raise ValueError(f"semgrep_exclude pattern {pattern!r} names no path; drop Semgrep "
+                             f"with --tools instead")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"semgrep_exclude pattern {pattern!r} needs a reason")
+        out.append({"pattern": pattern, "reason": reason.strip()})
+    return out
 
 
 def load(path, label, project_id=None, partial_is_gap=False, excluded=None):
@@ -71,6 +112,12 @@ def load(path, label, project_id=None, partial_is_gap=False, excluded=None):
     notes = []
     if hard:
         notes.append(f"incomplete: {len(hard)} scan error(s)")
+    # A run that scanned nothing found nothing because it looked at nothing: an exclusion
+    # that cut everything, or a wrong path. Older outputs without `paths` are not judged.
+    scanned = (doc.get("paths") or {}).get("scanned") if isinstance(doc.get("paths"), dict) else None
+    nothing = isinstance(scanned, list) and not scanned
+    if nothing:
+        notes.append("incomplete: Semgrep scanned 0 files")
     if warns:
         if partial_is_gap:
             notes.append(f"incomplete: {warns} file(s) only partly parsed")
@@ -85,7 +132,7 @@ def load(path, label, project_id=None, partial_is_gap=False, excluded=None):
                      + ", ".join(e["pattern"] for e in excluded) + ")")
     extra = {"excluded": excluded} if excluded else {}
     return rows, status(note="; ".join(notes),
-                        complete=not hard and not (warns and partial_is_gap),
+                        complete=not hard and not nothing and not (warns and partial_is_gap),
                         partial=warns, **extra)
 
 

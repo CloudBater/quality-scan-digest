@@ -1289,12 +1289,23 @@ class ReviewRound3(unittest.TestCase):
         ok = [{"pattern": "deploy/chart/templates", "reason": "Helm templates; Trivy Chart"}]
         self.assertEqual(runner.semgrep_excludes({"name": "a", "semgrep_exclude": ok}), ok)
         self.assertEqual(runner.semgrep_excludes({"name": "a"}), [])
-        for bad in ("deploy", ["deploy"], [{"pattern": "deploy"}],
-                    [{"pattern": "deploy", "reason": " "}], [{"pattern": "", "reason": "r"}],
-                    [{"pattern": "a\nb", "reason": "r"}], [{"pattern": "**", "reason": "r"}],
-                    [{"pattern": "*", "reason": "r"}], [{"pattern": "x", "reason": "r", "why": 1}]):
+        for bad in ("deploy", ["deploy"], [{"pattern": "a/b"}],
+                    [{"pattern": "a/b", "reason": " "}], [{"pattern": "", "reason": "r"}],
+                    [{"pattern": "a/\nb", "reason": "r"}],
+                    [{"pattern": "a/b", "reason": "r", "why": 1}]):
             with self.assertRaises(runner.ConfigError, msg=repr(bad)):
                 runner.semgrep_excludes({"name": "a", "semgrep_exclude": bad})
+        # Bare names match at any depth, negations invert, and wildcard-only patterns name no
+        # path: all rejected. Patterns that name a path pass, stripped.
+        for pattern in ("templates", "index.ts", "!k8s/templates", "**/", "/*", "**/**", "*.*",
+                        "?*", "[a-z]*", "./", "/.", "*/*"):
+            with self.assertRaises(runner.ConfigError, msg=pattern):
+                runner.semgrep_excludes({"name": "a", "semgrep_exclude": [
+                    {"pattern": pattern, "reason": "r"}]})
+        for pattern, kept in ((" k8s/templates ", "k8s/templates"), ("./index.ts", "./index.ts"),
+                              ("**/*.min.js", "**/*.min.js"), ("/vendor", "/vendor")):
+            self.assertEqual(runner.semgrep_excludes({"name": "a", "semgrep_exclude": [
+                {"pattern": pattern, "reason": " r "}]}), [{"pattern": kept, "reason": "r"}])
         with tempfile.TemporaryDirectory() as d, self.assertRaises(runner.ConfigError):
             runner.validate({"projects": [{"name": "a", "path": ".",
                                            "semgrep_exclude": [{"pattern": "x"}]}]}, d)
@@ -1306,7 +1317,7 @@ class ReviewRound3(unittest.TestCase):
         runner.run = lambda cmd, logfile, cwd=None, env=None: (seen.update(cmd=cmd) or 2)
         cfg = {"name": "a", "semgrep_exclude": [
             {"pattern": "k8s/templates", "reason": "r"},
-            {"pattern": "--config=evil", "reason": "r"}]}
+            {"pattern": "--config=/evil", "reason": "r"}]}
         try:
             d = tempfile.mkdtemp()
             for mode, token in (("public", None), ("ci", "secret-token")):
@@ -1315,8 +1326,8 @@ class ReviewRound3(unittest.TestCase):
                     os.environ["SEMGREP_APP_TOKEN"] = token
                 runner._semgrep(cfg, d, os.path.join(d, "o.json"), os.path.join(d, "l.log"), {}, mode)
                 self.assertEqual(seen["cmd"][-2:], ["--exclude=k8s/templates",
-                                                    "--exclude=--config=evil"], mode)
-                self.assertNotIn("--config=evil", seen["cmd"])
+                                                    "--exclude=--config=/evil"], mode)
+                self.assertNotIn("--config=/evil", seen["cmd"])
             runner._semgrep({"name": "a"}, d, os.path.join(d, "o.json"),
                             os.path.join(d, "l.log"), {}, "ci")
             self.assertFalse([a for a in seen["cmd"] if a.startswith("--exclude")])
@@ -1337,10 +1348,12 @@ class ReviewRound3(unittest.TestCase):
         plain = build_payload({"projects": [{"name": "a", "semgrep": f}]})["sources"]["a: Semgrep"]
         self.assertNotIn("excluded", plain)
         self.assertEqual(plain["note"], "")
-        # A hand-written manifest with a malformed entry keeps only the well-formed ones.
-        odd = build_payload({"projects": [{"name": "a", "semgrep": f, "semgrep_exclude": [
-            {"pattern": "x", "reason": "r"}, {"reason": "no pattern"}, "y"]}]})
-        self.assertEqual(odd["sources"]["a: Semgrep"]["excluded"], [{"pattern": "x", "reason": "r"}])
+        # A hand-written manifest is held to the same rules: a malformed entry fails the
+        # digest rather than silently losing the scope statement.
+        for bad in (["k8s/templates"], [{"pattern": "templates", "reason": "r"}],
+                    [{"pattern": "x/y"}], "k8s/templates"):
+            with self.assertRaises(ManifestError, msg=repr(bad)):
+                build_payload({"projects": [{"name": "a", "semgrep": f, "semgrep_exclude": bad}]})
         # Exclusions and a partial parse are reported side by side, neither hiding the other.
         both = build_payload({"projects": [{"name": "a", "semgrep_exclude": ex, "semgrep": tmpjson(
             {"results": [], "errors": [{"level": "warn", "path": "x.py"}]})}]})["sources"]["a: Semgrep"]
@@ -1354,6 +1367,23 @@ class ReviewRound3(unittest.TestCase):
             m2, _ = runner.scan({"projects": [{"name": "a", "path": ".", "semgrep_exclude": ex}]},
                                 d, os.path.join(d, "o2"), tools=())
             self.assertEqual(m2["projects"][0]["semgrep_exclude"], ex)
+
+    def test_a_semgrep_run_that_scanned_no_files_is_a_gap(self):
+        none = tmpjson({"results": [], "errors": [], "paths": {"scanned": []}})
+        _, st = semgrep.load(none, "A", excluded=[{"pattern": "a/b", "reason": "r"}])
+        self.assertFalse(st["complete"])
+        self.assertIn("scanned 0 files", st["note"])
+        some = tmpjson({"results": [], "errors": [], "paths": {"scanned": ["x.py"]}})
+        self.assertTrue(semgrep.load(some, "A")[1]["complete"])
+        # Outputs without `paths` (older Semgrep, hand-made) are not judged on it.
+        self.assertTrue(semgrep.load(tmpjson({"results": [], "errors": []}), "A")[1]["complete"])
+
+    def test_the_html_keeps_the_exclusion_scope_on_every_semgrep_chip(self):
+        ex = [{"pattern": "k8s/templates", "reason": "Helm templates"}]
+        for errors in ([], [{"level": "warn", "path": "x.py"}]):
+            page = render(build_payload({"projects": [{"name": "a", "semgrep_exclude": ex,
+                "semgrep": tmpjson({"results": [], "errors": errors})}]}))
+            self.assertIn("excluded by config (k8s/templates)", page, msg=repr(errors))
 
     def test_the_clamav_container_command_reports_a_freshclam_failure(self):
         from qsd import runner

@@ -28,6 +28,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from importlib import resources
 
 from .model import safe_name
+from .parsers import semgrep as p_semgrep
 from .waivers import load as waiver_load
 from .parsers.sonarqube import MEASURE_KEYS, Forbidden, SonarError, api, fetch_all, waived_count
 
@@ -283,38 +284,12 @@ def _roots(path):
     return out
 
 
-# Patterns that would exclude the whole checkout: a scope cut that large is not an exclusion.
-_EXCLUDE_EVERYTHING = {"*", "**", "/", ".", "./", "**/*", "/**"}
-
-
 def semgrep_excludes(project):
-    """The project's `semgrep_exclude` entries as [{pattern, reason}], validated.
-
-    Each entry narrows what Semgrep scans, so each carries a reason, and the report states
-    every one: an excluded path must never read as a scanned one.
-    """
-    name = project.get("name", "")
-    entries = project.get("semgrep_exclude")
-    if entries is None:
-        return []
-    if not isinstance(entries, list):
-        raise ConfigError(f"{name}: semgrep_exclude must be a list of {{pattern, reason}}")
-    out = []
-    for e in entries:
-        if not isinstance(e, dict) or set(e) - {"pattern", "reason"}:
-            raise ConfigError(f"{name}: semgrep_exclude entry {e!r} must be "
-                              f"{{\"pattern\": ..., \"reason\": ...}}")
-        pattern, reason = e.get("pattern"), e.get("reason")
-        if not isinstance(pattern, str) or not pattern.strip() or "\n" in pattern:
-            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} must be a "
-                              f"non-empty single-line glob")
-        if pattern.strip() in _EXCLUDE_EVERYTHING:
-            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} excludes the whole "
-                              f"checkout; drop Semgrep with --tools instead")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ConfigError(f"{name}: semgrep_exclude pattern {pattern!r} needs a reason")
-        out.append({"pattern": pattern.strip(), "reason": reason.strip()})
-    return out
+    """The project's `semgrep_exclude` entries, validated (see parsers.semgrep.check_excludes)."""
+    try:
+        return p_semgrep.check_excludes(project.get("semgrep_exclude"))
+    except ValueError as exc:
+        raise ConfigError(f"{project.get('name', '')}: {exc}") from None
 
 
 def validate(config, base):

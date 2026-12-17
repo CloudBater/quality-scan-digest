@@ -84,7 +84,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 | `semgrep_mode` | `auto`（預設）、`ci`（必須有 token，絕不退回公開規則）、或 `public` |
 | `semgrep_partial_is_gap` | 預設 `false`：Semgrep 只能部分解析的檔案算醒目標示的**部分掃描（PARTIAL SCAN）**：來源仍算完整，`sources.*.partial` 記錄檔案數，終端機與 HTML 都會明講。`true` 則算缺口（`incomplete`，strict 結束代碼 2）。Semgrep 的嚴重錯誤一律算不完整 |
 | `semgrep_branch` | 每個專案：`semgrep ci` 把這次掃描歸到哪個分支名稱（`SEMGREP_BRANCH`） |
-| `semgrep_exclude` | 每個專案：`[{"pattern": "deploy/chart/templates", "reason": "Helm 模板，由 Trivy Chart 掃描"}]`。每個 pattern 以 `--exclude=` 傳給 Semgrep（gitignore 語法，加在 Semgrep 自己的預設排除之上），`ci` 與 `scan` 模式都適用。必須寫 reason；會排除整個 checkout 的 pattern 會被拒絕。報告會在 `sources.*.excluded` 與該來源的 note 列出每一條，排除的路徑不會被當成已掃描。適用於 Semgrep 無法解析、但有其他工具涵蓋的檔案（模板化的 YAML、parser 不支援的語法） |
+| `semgrep_exclude` | 每個專案：`[{"pattern": "deploy/chart/templates", "reason": "Helm 模板，由 Trivy Chart 掃描"}]`。每個 pattern 以 `--exclude=` 傳給 Semgrep（gitignore 語法，加在 Semgrep 自己的預設排除之上），`ci` 與 `scan` 模式都適用。必須寫 reason。pattern 必須含有 `/`（以 checkout 根目錄為基準，而不是任何深度都比對）、必須指名實際路徑、不能是 `!` 否定；Semgrep 若一個檔案都沒掃到，會被標為 incomplete。報告會在 `sources.*.excluded` 與該來源的 note 列出每一條，排除的路徑不會被當成已掃描。適用於 Semgrep 無法解析、但有其他工具涵蓋的檔案（模板化的 YAML、parser 不支援的語法） |
 
 最上層可設定 `snyk_severity`（預設 `high`）和 `trivy_severity`（預設 `CRITICAL,HIGH`）。這些門檻會記錄在報告的 `settings` 裡，因為「門檻以上沒有發現」和「完全沒有發現」是兩回事。
 

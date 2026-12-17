@@ -10,10 +10,14 @@ All notable changes to this project are documented here. The format follows
 - **`semgrep_exclude`: keep paths Semgrep cannot read out of its scan, on the record.** Per
   project, a list of `{"pattern", "reason"}`; each pattern is passed as `--exclude=PATTERN` to
   `semgrep ci` and `semgrep scan`. Meant for files Semgrep can only partly parse and another tool
-  covers, such as Helm templates (Trivy Chart renders them). A reason is required, and a pattern
-  that would exclude the whole checkout is rejected. The report states the scope every time:
+  covers, such as Helm templates (Trivy Chart renders them). A reason is required; a pattern must
+  contain a `/` (anchored at the checkout root), name something literal, and not be a `!` negation.
+  Hand-written manifests are held to the same rules. The report states the scope every time:
   `sources.*.excluded` (optional, schema 1.2) lists the entries and the source note names the
-  patterns. A config without it writes the same manifest and report as before.
+  patterns, on the HTML chip too.
+- A Semgrep run whose output says it scanned no files is a gap (`incomplete`), whatever cut them.
+
+A config without `semgrep_exclude` writes the same manifest and report as before.
 
 ## [0.7.0] - 2026-12-09
 
