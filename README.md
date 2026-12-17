@@ -96,7 +96,7 @@ the config file and may not point outside the project. See
 | `sonar_project_key` | Defaults to `name` |
 | `snyk_open_source_args` | Defaults to `--all-projects --fail-fast` |
 | `image` | Image for Snyk Container. Pin a **digest** of what you shipped, not a moving tag |
-| `helm.chart`, `helm.values`, `helm.extra_manifests` | Rendered into a temp dir (removed afterwards) before IaC scanning; Snyk cannot parse raw templates |
+| `helm.chart`, `helm.values`, `helm.extra_manifests` | Rendered into a temp dir (removed afterwards) before IaC scanning; Snyk cannot parse raw templates. `helm` may also be a **list** of such entries for a repository with several charts: each is rendered and scanned, and they merge into the one `Snyk IaC` and `Trivy Chart` sources (any chart failing makes the source a gap). The first chart keeps the locations a single chart has; each further chart's Trivy targets are prefixed with its chart path, so two charts' `templates/…` never share a location |
 | `semgrep_config` | Ruleset used when `SEMGREP_APP_TOKEN` is not set (default `p/default`) |
 | `osv_offline` | `true`: OSV-Scanner downloads offline databases instead of querying osv.dev (native CLI only) |
 | `gitleaks_mode` | `git` (full history; default inside a repository) or `dir` (files only) |

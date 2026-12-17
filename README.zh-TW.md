@@ -73,7 +73,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 | `sonar_project_key` | 預設為 `name` |
 | `snyk_open_source_args` | 預設為 `--all-projects --fail-fast` |
 | `image` | 給 Snyk Container 掃的映像檔。請固定成實際出貨版本的 **digest**，不要用會變動的 tag |
-| `helm.chart`、`helm.values`、`helm.extra_manifests` | 掃 IaC 前先 render 到暫存目錄（用完即刪）；Snyk 無法直接讀 Helm 範本 |
+| `helm.chart`、`helm.values`、`helm.extra_manifests`（`helm` 也可以是多個 chart 的 **list**：每個都會渲染並掃描，合併成同一個 `Snyk IaC` 與 `Trivy Chart` 來源，任何一個失敗整個來源就是 gap；第一個 chart 的位置不變，之後每個 chart 的 Trivy target 會加上 chart 路徑前綴，避免 `templates/…` 撞名） | 掃 IaC 前先 render 到暫存目錄（用完即刪）；Snyk 無法直接讀 Helm 範本 |
 | `semgrep_config` | 沒設定 `SEMGREP_APP_TOKEN` 時使用的規則集（預設 `p/default`） |
 | `osv_offline` | `true` 時 OSV-Scanner 下載離線資料庫比對，不查詢 osv.dev（需原生 CLI） |
 | `gitleaks_mode` | `git`（掃完整歷史；在 repository 內的預設值）或 `dir`（只掃檔案） |

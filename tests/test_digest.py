@@ -1385,6 +1385,94 @@ class ReviewRound3(unittest.TestCase):
                 "semgrep": tmpjson({"results": [], "errors": errors})}]}))
             self.assertIn("excluded by config (k8s/templates)", page, msg=repr(errors))
 
+    # -- several helm charts
+    def test_helm_takes_one_chart_or_a_list_and_rejects_malformed_entries(self):
+        from qsd import runner
+        one = {"chart": "deploy/a", "values": ["deploy/a/v.yaml"]}
+        self.assertEqual(runner.helm_charts({"helm": one}), [one])
+        self.assertEqual(runner.helm_charts({"helm": [one, {"chart": "deploy/b"}]})[1]["chart"],
+                         "deploy/b")
+        self.assertEqual(runner.helm_charts({}), [])
+        runner._check_helm({"name": "a", "helm": [one, {"chart": "deploy/b"}]})
+        for bad in ([], [{"values": []}], [one, one], [{"chart": "x", "value": []}],
+                    {"chart": "x", "values": "v.yaml"}, {"chart": "x", "extra_manifests": 1}, "x"):
+            with self.assertRaises(runner.ConfigError, msg=repr(bad)):
+                runner._check_helm({"name": "a", "helm": bad})
+        # Checked before any scanner runs, as part of the config.
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(runner.ConfigError):
+            runner.validate({"projects": [{"name": "a", "path": ".", "helm": [one, one]}]}, d)
+
+    def test_several_charts_render_side_by_side_and_the_first_keeps_its_names(self):
+        from qsd import runner
+        root = tempfile.mkdtemp()
+        for d in ("deploy/a", "deploy/b", "deploy/a/manual", "deploy/b/manual"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for d in ("deploy/a/manual", "deploy/b/manual"):
+            open(os.path.join(root, d, "extra.yaml"), "w").close()
+        seen = []
+        real = (runner.have, runner._subprocess_run)
+        runner.have = lambda t: True
+        def render(cmd, **kw):
+            seen.append(cmd)
+            kw["stdout"].write(cmd[3])
+            return subprocess.CompletedProcess(cmd, 0)
+        runner._subprocess_run = render
+        try:
+            state, where = runner.render_helm({"helm": [
+                {"chart": "deploy/a", "extra_manifests": "deploy/a/manual"},
+                {"chart": "deploy/b", "extra_manifests": "deploy/b/manual"}]}, root,
+                os.path.join(root, "helm.log"))
+            self.assertEqual(state, "rendered")
+            self.assertEqual(sorted(os.listdir(where)), ["chart-deploy-b.yaml", "chart.yaml",
+                                                         "deploy-b-extra.yaml", "extra.yaml"])
+            self.assertTrue(open(os.path.join(where, "chart-deploy-b.yaml")).read().endswith("deploy/b"))
+            # One failing chart fails the render: a half-rendered IaC scan must not pass.
+            runner._subprocess_run = lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 1 if cmd[3].endswith("deploy/b") else 0)
+            state, why = runner.render_helm({"helm": [{"chart": "deploy/a"}, {"chart": "deploy/b"}]},
+                                            root, os.path.join(root, "helm.log"))
+            self.assertEqual(state, "failed")
+            self.assertIn("deploy/b", why)
+        finally:
+            runner.have, runner._subprocess_run = real
+
+    def test_several_charts_merge_into_one_trivy_chart_source_without_colliding(self):
+        from qsd import runner
+        root = tempfile.mkdtemp()
+        for d in ("deploy/a", "deploy/b"):
+            os.makedirs(os.path.join(root, d))
+        fail = set()
+
+        def fake(args, logfile, cwd=None, env=None):
+            out, chart = args[args.index("--output") + 1], args[-1]
+            if chart.endswith(tuple(fail)):
+                return 1
+            with open(out, "w") as fh:
+                json.dump({"SchemaVersion": 2, "Results": [{"Target": "templates/web.yaml",
+                    "Misconfigurations": [{"ID": "KSV-1", "Severity": "HIGH", "Status": "FAIL"}]}]}, fh)
+            return 0
+        real = runner.run
+        runner.run = fake
+        out = os.path.join(root, "p-trivy-chart.json")
+        base = ["config", "--format", "json", "--output"]
+        lg = lambda t: os.path.join(root, t + ".log")
+        charts = [{"chart": "deploy/a"}, {"chart": "deploy/b/"}]
+        try:
+            notes = {}
+            runner._trivy_charts(base, root, charts, out, lg, notes)
+            self.assertEqual(notes, {})
+            targets = [r["Target"] for r in json.load(open(out))["Results"]]
+            self.assertEqual(targets, ["templates/web.yaml", "deploy/b/templates/web.yaml"])
+            rows, st = trivy.load(out, "A")
+            self.assertEqual(len(rows), 2)
+            fail.add("deploy/b")
+            notes = {}
+            runner._trivy_charts(base, root, charts, out, lg, notes)
+            self.assertIn("deploy/b", notes["Trivy Chart"])
+            self.assertFalse(os.path.exists(out))
+        finally:
+            runner.run = real
+
     def test_the_clamav_container_command_reports_a_freshclam_failure(self):
         from qsd import runner
         seen = {}
