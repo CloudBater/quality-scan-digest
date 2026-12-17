@@ -1451,6 +1451,36 @@ class ReviewRound3(unittest.TestCase):
         finally:
             runner.have, runner._subprocess_run = real
 
+    def test_the_trivy_job_scans_every_chart_of_a_list_not_only_the_first(self):
+        from qsd import runner
+        root = os.path.realpath(tempfile.mkdtemp())
+        for d in ("deploy/a", "deploy/b", "raw", "logs"):
+            os.makedirs(os.path.join(root, d))
+        scanned = []
+
+        def fake(args, logfile, cwd=None, env=None):
+            scanned.append(args[-1])
+            with open(args[args.index("--output") + 1], "w") as fh:
+                json.dump({"SchemaVersion": 2, "Results": []}, fh)
+            return 0
+        real = (runner.run, runner.have)
+        runner.run, runner.have = fake, (lambda t: True)
+        try:
+            pr = {"name": "p", "path": root,
+                  "cfg": {"helm": [{"chart": "deploy/a"}, {"chart": "deploy/b"}]}}
+            settings = {"trivy_severity": "HIGH,CRITICAL"}
+            (tool, job), = runner._project_jobs(pr, os.path.join(root, "raw"),
+                                                 os.path.join(root, "logs"), ("trivy",), settings)
+            out, notes = {}, {}
+            job(out, notes, settings)
+        finally:
+            runner.run, runner.have = real
+        self.assertEqual(tool, "trivy")
+        charts = [os.path.relpath(os.path.realpath(c), root) for c in scanned]
+        self.assertEqual(sorted(c for c in charts if c != "."), ["deploy/a", "deploy/b"])
+        self.assertEqual(notes, {})
+        self.assertTrue(os.path.exists(out["trivy"]["Chart"]))
+
     def test_several_charts_merge_into_one_trivy_chart_source_without_colliding(self):
         from qsd import runner
         root = tempfile.mkdtemp()
