@@ -60,7 +60,7 @@ qsd scan examples/qsd.example.json --release v1.4.0 --out-dir qsd-out
 
 每次執行都會建立一個全新、僅限本人存取（`0700`）的目錄 `qsd-out/run-<時間>-<id>/`，內含 `report.json`、`report.html`、`manifest.json`、`raw/` 底下各工具的原始輸出，以及 `logs/` 底下各工具的紀錄。**請把這個目錄當成機密**：原始輸出和紀錄裡有程式碼片段，以及關於你系統的掃描結果。
 
-**工具會同時執行**：`--jobs 4`（預設）最多同時跑四個工具（包含 SonarQube），但同一個工具絕不會同時跑兩次，所以各掃描器的 API 與本機快取負載和以前一樣。報告內容與 `--jobs` 無關；`--jobs 1` 則是一個接一個跑。此時 SonarQube、Semgrep 與 Snyk 會同時執行：在筆電上請給 Docker 足夠記憶體（SonarQube 約需 4–5 GB），若有工具因記憶體不足被終止（會顯示為缺口而非錯誤），改用 `--jobs 1` 或 `2`。不同工具的進度訊息會交錯，各工具完整的 log 在 `logs/`。按 Ctrl-C 會讓每個工具在下一步停下，並且仍會關閉 SonarQube。
+**工具會同時執行**：`--jobs 4`（預設）最多同時跑四個工具（包含 SonarQube），但同一個工具絕不會同時跑兩次，所以各掃描器的 API 與本機快取負載和以前一樣。報告內容與 `--jobs` 無關；`--jobs 1` 則是一個接一個跑。此時 SonarQube、Semgrep 與 Snyk 會同時執行：在筆電上請給 Docker 至少 8 GB。SonarQube 約需 3 GB，掃描 7 萬行的 TypeScript repo 時，它的 scanner 容器還要再約 3 GB，更大的 repo 需要更多。因記憶體不足被終止的工具會顯示為缺口而非錯誤：如果是 SonarQube，請停掉其他容器或給 Docker 更多記憶體；如果是電腦本身記憶體不足，改用 `--jobs 1` 或 `2`。不同工具的進度訊息會交錯，各工具完整的 log 在 `logs/`。按 Ctrl-C 會讓每個工具在下一步停下，並且仍會關閉 SonarQube。
 
 用 `--tools snyk,trivy,clamav` 可以只跑部分工具。設定檔中的路徑以設定檔所在位置為基準，且不能指到專案外面。範例見 [`examples/qsd.example.json`](examples/qsd.example.json)：
 
@@ -102,7 +102,7 @@ qsd digest manifest.json --json-out report.json --lenient
 
 範例見 [`examples/manifest.example.json`](examples/manifest.example.json)。若你已自行產出，這裡也接受 Trivy 漏洞輸出（`trivy fs|image --format json`）；`qsd scan` 本身仍只跑 **config**。
 
-SonarQube 可以從匯出的 API 回應（`issues`、`hotspots`、`measures`）讀取，也可以設定 `SONAR_TOKEN` 後，從 `{"host": "...", "project_key": "..."}` 即時讀取。token 只會送往 `https://` 主機，或本機 loopback 上的 HTTP；不會跟隨轉址，也絕不會從 manifest 讀取 token。請使用 user token：analysis token 讀不到 hotspot，報告會標成不完整。
+SonarQube 可以從匯出的 API 回應（`issues`、`hotspots`、`measures`）讀取，也可以設定 `SONAR_TOKEN` 後，從 `{"host": "...", "project_key": "..."}` 即時讀取。token 只會送往 `https://` 主機，或本機 loopback 上的 HTTP；不會跟隨轉址，也絕不會從 manifest 讀取 token。請使用 user token：analysis token 讀不到 hotspot，報告會標成不完整。如果讀到的 issue 比 SonarQube 自己的 `bugs`、`vulnerabilities`、`code_smells` 統計加起來還少，代表它的搜尋索引有遺漏，報告同樣會標成不完整。
 
 結束代碼：**沒有任何**來源被收集或輸入無效時為 `1`；**預設**在任何必要來源不完整時為 `2`（`--lenient` / `--no-strict` 才放行；同時給 `--strict --lenient` 會報錯）。
 

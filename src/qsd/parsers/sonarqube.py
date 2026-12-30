@@ -14,6 +14,7 @@ PAGE_SIZE = 500
 MAX_ISSUES = 10_000
 MEASURE_KEYS = ("ncloc,coverage,duplicated_lines_density,bugs,vulnerabilities,"
                 "code_smells,security_hotspots,sqale_index")
+ISSUE_MEASURES = ("bugs", "vulnerabilities", "code_smells")  # together, every open issue
 
 
 class Forbidden(Exception):
@@ -138,6 +139,24 @@ def load_files(cfg):
     return doc
 
 
+def _shortfall(measures, read):
+    """A gap note when SonarQube's own measures count more open issues than were read.
+
+    The issue list and its total both come from the search index, so an index that lost
+    documents agrees with itself. Measures are kept in the database. Only "fewer read than
+    counted" is a gap: a server that counts less than it lists has hidden nothing.
+    """
+    counted = 0
+    for key in ISSUE_MEASURES:
+        try:
+            counted += int(float(measures.get(key) or 0))
+        except (TypeError, ValueError, OverflowError):
+            return f"incomplete: SonarQube's {key} measure is not a number"
+    if counted > read:
+        return f"incomplete: {read} issues read, but SonarQube's measures count {counted}"
+    return ""
+
+
 def to_rows(doc, label, project_id=None):
     issues_doc = doc.get("issues") or {}
     if not isinstance(issues_doc, dict) or "issues" not in issues_doc:
@@ -145,7 +164,8 @@ def to_rows(doc, label, project_id=None):
     notes = []
     issues = issues_doc.get("issues") or []
     total = issues_doc.get("total", issues_doc.get("paging", {}).get("total", len(issues)))
-    if total > len(issues):
+    truncated = total > len(issues)
+    if truncated:
         notes.append(f"incomplete: {len(issues)} of {total} issues read")
 
     hs_doc = doc.get("hotspots")
@@ -173,6 +193,10 @@ def to_rows(doc, label, project_id=None):
         # otherwise read as a clean project.
         if analysed <= 0:
             notes.append("incomplete: no lines of code analysed (check sonar.sources and exclusions)")
+        # A list already known to be short has its own note.
+        gap = "" if truncated else _shortfall(measures, len(issues))
+        if gap:
+            notes.append(gap)
 
     rows = []
     for i in issues:

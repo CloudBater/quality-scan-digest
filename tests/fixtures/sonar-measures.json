@@ -7,11 +7,11 @@
    },
    {
     "metric": "bugs",
-    "value": "2"
+    "value": "0"
    },
    {
     "metric": "code_smells",
-    "value": "7"
+    "value": "1"
    },
    {
     "metric": "vulnerabilities",

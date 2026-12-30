@@ -832,6 +832,32 @@ class ReviewFixes(unittest.TestCase):
         doc["measures"]["component"]["measures"][0]["value"] = "120"
         self.assertEqual(sonarqube.to_rows(doc, "A")[1]["note"], "")
 
+    @staticmethod
+    def _sonar_doc(issues=0, **measures):
+        return {"issues": {"issues": [{"rule": "r", "component": "p:a.py"}] * issues, "total": issues},
+                "hotspots": {"hotspots": [], "total": 0},
+                "measures": {"component": {"measures": [
+                    {"metric": k, "value": v} for k, v in {"ncloc": "9", **measures}.items()]}}}
+
+    def test_fewer_sonar_issues_than_its_measures_count_is_incomplete(self):
+        def note(*a, **k):
+            _, st, _ = sonarqube.to_rows(self._sonar_doc(*a, **k), "A")
+            self.assertEqual(st["complete"], not st["note"])
+            return st["note"]
+        full = {"bugs": "1", "vulnerabilities": "1", "code_smells": "2"}
+        self.assertEqual(note(4, **full), "")
+        self.assertEqual(note(3, **full),
+                         "incomplete: 3 issues read, but SonarQube's measures count 4")
+        for key in full:                             # each one is counted
+            self.assertIn("0 issues read", note(**{key: "1"}))
+        self.assertEqual(note(5, **full), "")        # more read than counted: nothing lost
+        self.assertIn("not a number", note(4, **{**full, "bugs": "many"}))
+
+    def test_a_truncated_sonar_list_is_reported_once(self):
+        doc = self._sonar_doc(1, bugs="3")
+        doc["issues"]["total"] = 3
+        self.assertEqual(sonarqube.to_rows(doc, "A")[1]["note"], "incomplete: 1 of 3 issues read")
+
     # -- CLI and the rest of the review's mutation list
     def test_strict_and_lenient_together_is_an_error(self):
         env = dict(os.environ, PYTHONPATH=os.path.join(HERE, "..", "src"))
