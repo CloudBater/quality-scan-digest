@@ -33,10 +33,10 @@ services:
       SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonarqube
       SONAR_JDBC_USERNAME: sonarqube
       SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD:?set SONAR_DB_PASSWORD}
-      # SonarSource's small-scale sizing (4 GB / 2 cores); raise for large codebases.
+      # Sized so SonarQube and its scanner container fit an 8 GB Docker VM; raise for large codebases.
       SONAR_WEB_JAVAOPTS: '-Xmx1g -Xms256m'
       SONAR_CE_JAVAOPTS: '-Xmx2g -Xms512m'
-      SONAR_SEARCH_JAVAOPTS: '-Xmx2g -Xms2g'
+      SONAR_SEARCH_JAVAOPTS: '-Xmx1g -Xms1g'
     ports:
       # Loopback only: the scanner joins the compose network, and only this
       # machine needs the API.

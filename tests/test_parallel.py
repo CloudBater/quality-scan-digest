@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from importlib import resources
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -264,6 +266,17 @@ class Parallel(unittest.TestCase):
             with self.subTest(jobs=bad), self.assertRaises(runner.ConfigError):
                 runner.scan({"projects": [{"name": "a", "path": "."}]}, ".", "unused",
                             tools=("trivy",), jobs=bad)
+
+
+class SonarMemoryTest(unittest.TestCase):
+    def test_server_heaps_leave_room_for_the_scanner_on_8_gb(self):
+        text = (resources.files("qsd") / "data" / "sonarqube-compose.yml").read_text("utf-8")
+        heaps = {name: (int(top), low) for name, top, low in
+                 re.findall(r"SONAR_(\w+)_JAVAOPTS: '-Xmx(\d+)g -Xms(\w+)'", text)}
+        self.assertEqual(set(heaps), {"WEB", "CE", "SEARCH"})
+        self.assertLessEqual(sum(top for top, _ in heaps.values()), 4)
+        # Elasticsearch wants a fixed heap: equal minimum and maximum.
+        self.assertEqual(heaps["SEARCH"], (1, "1g"))
 
 
 if __name__ == "__main__":
