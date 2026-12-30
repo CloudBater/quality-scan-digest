@@ -7,10 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [0.8.1] - 2026-12-30
 
 ### Fixed
-- **SonarQube's search heap is 1 GiB instead of 2 GiB**, so SonarQube and its scanner container fit
-  an 8 GB Docker VM. On a repository of about 70k lines of TypeScript, the kernel killed SonarQube
-  partway through two scans in a row. The source was correctly reported as not collected, so the
-  strict runs failed. The rules, and what is scanned, do not change.
+- **SonarQube's search heap is 1 GiB instead of 2 GiB** (SonarSource's default is 512 MiB), so
+  SonarQube and its scanner container fit an 8 GB Docker VM. Scanning two repositories of about 70k
+  lines each (Python, TypeScript), the kernel killed SonarQube in two runs in a row, once in each
+  repository's scan. The source was correctly reported as not collected, so the strict runs failed.
+  The rules, and what is scanned, do not change.
 
 ## [0.8.0] - 2026-12-17
 

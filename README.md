@@ -78,10 +78,11 @@ logs contain code snippets and findings about your systems.
 **Tools run side by side**: `--jobs 4` (the default) runs up to four tools at once, SonarQube
 included, but never two runs of the same tool, so each scanner's API and local cache see the same
 load as before. The report does not depend on `--jobs`; `--jobs 1` runs them one after another.
-SonarQube, Semgrep and Snyk then run at the same time: on a laptop, give Docker 8 GB (SonarQube
-takes about 3 GB, and its scanner container about as much again on a large TypeScript repository),
-and stop other containers or use `--jobs 1` or `2` if a tool gets killed for memory (that shows up
-as a gap, not an error). Progress lines from different tools interleave; each tool's own log is under
+SonarQube, Semgrep and Snyk then run at the same time: on a laptop, give Docker at least
+8 GB. SonarQube takes about 3 GB and its scanner container about as much again on a 70k-line
+TypeScript repository; larger ones need more. A tool killed for memory shows up as a gap, not an
+error: if it is SonarQube, stop other containers or give Docker more; if the machine itself runs
+short, use `--jobs 1` or `2`. Progress lines from different tools interleave; each tool's own log is under
 `logs/`. Ctrl-C stops every tool at its next step and still tears SonarQube down.
 
 Limit the tools with `--tools snyk,trivy,clamav`. Paths in the config resolve against

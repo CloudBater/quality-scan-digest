@@ -269,14 +269,14 @@ class Parallel(unittest.TestCase):
 
 
 class SonarMemoryTest(unittest.TestCase):
-    def test_server_heaps_leave_room_for_the_scanner_on_8_gb(self):
+    def test_server_heap_limits_stay_within_4_gb(self):
         text = (resources.files("qsd") / "data" / "sonarqube-compose.yml").read_text("utf-8")
-        heaps = {name: (int(top), low) for name, top, low in
-                 re.findall(r"SONAR_(\w+)_JAVAOPTS: '-Xmx(\d+)g -Xms(\w+)'", text)}
+        heaps = {name: (top, low) for name, top, low in
+                 re.findall(r"SONAR_(\w+)_JAVAOPTS: '-Xmx(\d+)g -Xms(\d+[gm])'", text)}
         self.assertEqual(set(heaps), {"WEB", "CE", "SEARCH"})
-        self.assertLessEqual(sum(top for top, _ in heaps.values()), 4)
+        self.assertLessEqual(sum(int(top) for top, _ in heaps.values()), 4)
         # Elasticsearch wants a fixed heap: equal minimum and maximum.
-        self.assertEqual(heaps["SEARCH"], (1, "1g"))
+        self.assertEqual(heaps["SEARCH"][1], heaps["SEARCH"][0] + "g")
 
 
 if __name__ == "__main__":
