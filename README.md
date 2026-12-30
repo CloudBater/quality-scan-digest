@@ -139,7 +139,9 @@ SonarQube is read from exported API responses (`issues`, `hotspots`, `measures`)
 live from `{"host": "...", "project_key": "..."}` with `SONAR_TOKEN` set. The token is
 only sent to `https://` hosts or plain HTTP on loopback, redirects are never followed,
 and a token is never read from the manifest itself. Use a user token: an analysis
-token cannot read hotspots, which is reported as incomplete.
+token cannot read hotspots, which is reported as incomplete. So is reading fewer issues than
+SonarQube's own `bugs`, `vulnerabilities` and `code_smells` measures count, which means its search
+index lost some.
 
 Exit codes: `1` when **no** source was collected or the input is invalid; **`2` by
 default** when any required source is incomplete (`--lenient` / `--no-strict` to allow;

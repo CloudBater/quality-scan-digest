@@ -102,7 +102,7 @@ qsd digest manifest.json --json-out report.json --lenient
 
 範例見 [`examples/manifest.example.json`](examples/manifest.example.json)。若你已自行產出，這裡也接受 Trivy 漏洞輸出（`trivy fs|image --format json`）；`qsd scan` 本身仍只跑 **config**。
 
-SonarQube 可以從匯出的 API 回應（`issues`、`hotspots`、`measures`）讀取，也可以設定 `SONAR_TOKEN` 後，從 `{"host": "...", "project_key": "..."}` 即時讀取。token 只會送往 `https://` 主機，或本機 loopback 上的 HTTP；不會跟隨轉址，也絕不會從 manifest 讀取 token。請使用 user token：analysis token 讀不到 hotspot，報告會標成不完整。
+SonarQube 可以從匯出的 API 回應（`issues`、`hotspots`、`measures`）讀取，也可以設定 `SONAR_TOKEN` 後，從 `{"host": "...", "project_key": "..."}` 即時讀取。token 只會送往 `https://` 主機，或本機 loopback 上的 HTTP；不會跟隨轉址，也絕不會從 manifest 讀取 token。請使用 user token：analysis token 讀不到 hotspot，報告會標成不完整。如果讀到的 issue 比 SonarQube 自己的 `bugs`、`vulnerabilities`、`code_smells` 統計加起來還少，代表它的搜尋索引有遺漏，報告同樣會標成不完整。
 
 結束代碼：**沒有任何**來源被收集或輸入無效時為 `1`；**預設**在任何必要來源不完整時為 `2`（`--lenient` / `--no-strict` 才放行；同時給 `--strict --lenient` 會報錯）。
 

@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
   lines each (Python, TypeScript), the kernel killed SonarQube in two runs in a row, once in each
   repository's scan. The source was correctly reported as not collected, so the strict runs failed.
   The rules, and what is scanned, do not change.
+- **A SonarQube search index that lost issues is a gap, not a smaller clean result.** The issue list
+  and its total both come from that index, so they agree even when documents are missing. The source
+  is now `incomplete` when fewer issues were read than SonarQube's own `bugs`, `vulnerabilities` and
+  `code_smells` measures count. Exports without those measures are read as before.
 
 ## [0.8.0] - 2026-12-17
 
